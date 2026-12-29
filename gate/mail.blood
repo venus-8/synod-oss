@@ -1,0 +1,573 @@
+// Names, sending, notices and the join journal (MAIL-1 to MAIL-14, MAIL-29 to MAIL-40).
+namespace synod_gate
+
+@derive(Copy, Eq)
+priv enum NameWrite { Saved, Left, NoEntry, Replaced, Unavailable }
+
+@derive(Copy, Eq)
+priv enum SendError { NotFound, Forbidden, Notice, WrongRecipient, TooDeep, UnknownRole, BadAnswer, IdTaken, Unavailable }
+priv enum SendOutcome { Sent { id: str, first: FirstAnswer }, Failed { error: SendError } }
+
+/// How a send writes the record of its message: kept as it is, new, or over one that cannot be read.
+@derive(Copy)
+priv enum RecordWrite { Keep, Create, Replace { revision: u64 } }
+
+@derive(std.Json)
+priv struct RoleSummary { role: str, held: bool, harness: str, last_seen: str }
+
+@derive(Copy, Eq)
+priv enum ListError { Unavailable }
+
+// MAIL-38/39: journal failures are best effort and each pair of name and session is stored once.
+priv fn record_join_store(
+    raw: u64,
+    name: str,
+    holder: str,
+    harness: str,
+    host: Option<str>,
+    folder: Option<str>,
+    first_seen: str,
+) -> bool needs { Nats, std.mem.Arena, std.sys.Clock, std.sys.Stdio } fails { std.Malformed } {
+    let session: str = session_base(holder)
+    let encoded_len: u64 = std.enc.base64_encoded_len(session.len(), .UrlNoPad)
+    // 200 characters of four bytes each take 1067.
+    let encoded: [u8; 1100] = [0u8; 1100]
+    if encoded_len > encoded.len() { return false }
+    let written: u64 = std.enc.base64_encode_into(std.bytes.of_str(session), .UrlNoPad, mut encoded[0u64..encoded_len])
+    let suffix: str = std.text.from_utf8_slice(encoded[0u64..written])?
+    let key: str = "$name.$suffix"
+    if !ensure_bucket(raw, "joins", 0i64)? {
+        log_line("warn", "join journal unavailable")
+        return false
+    }
+    let entry: JoinRecord = JoinRecord {
+        name: name.clone(), session: session.clone(), harness: harness.clone(), host: host.clone(), folder: folder.clone(), first_seen: first_seen.clone(),
+    }
+    let saved: bool = match get_record<JoinRecord>(raw, "joins", key)? {
+        StoreRead.Found { .. } => true,
+        StoreRead.Missing => create_record(raw, "joins", key, entry)?,
+        StoreRead.BadRecord { revision } => update_record(raw, "joins", key, entry, revision)?,
+        StoreRead.Unavailable => false,
+    }
+    if !saved { log_line("warn", "join journal write failed") }
+    saved
+}
+
+priv fn list_roles(raw: u64, now_ms: u64) -> Result<Vec<RoleSummary>, ListError>
+    needs { Nats, std.mem.Arena, std.sys.Clock, std.sys.Stdio }
+    fails { std.Malformed }
+{
+    let .Some(keys) = list_keys(raw, "names")? else { return .Err(ListError.Unavailable) }
+    keys.sort()
+    let roles: Vec<RoleSummary> = []
+    for role in keys.view_of() {
+        match get_record<NameRecord>(raw, "names", role)? {
+            StoreRead.Found { value, .. } => roles.push(RoleSummary {
+                role: role.clone(), held: name_held(value, now_ms),
+                harness: value.harness.clone(), last_seen: value.last_seen.clone(),
+            }),
+            StoreRead.Missing => (),
+            StoreRead.BadRecord { .. } => log_line("warn", "skipping malformed name record"),
+            StoreRead.Unavailable => return .Err(ListError.Unavailable),
+        }
+    }
+    .Ok(move roles)
+}
+
+priv fn list_joins(raw: u64) -> Result<Vec<JoinRecord>, ListError>
+    needs { Nats, std.mem.Arena, std.sys.Clock, std.sys.Stdio }
+    fails { std.Malformed }
+{
+    if !ensure_bucket(raw, "joins", 0i64)? { return .Err(ListError.Unavailable) }
+    let .Some(keys) = list_keys(raw, "joins")? else { return .Err(ListError.Unavailable) }
+    let joins: Vec<JoinRecord> = []
+    for key in keys.view_of() {
+        match get_record<JoinRecord>(raw, "joins", key)? {
+            StoreRead.Found { value, .. } => joins.push(value),
+            StoreRead.Missing => (),
+            StoreRead.BadRecord { .. } => log_line("warn", "skipping malformed join record"),
+            StoreRead.Unavailable => return .Err(ListError.Unavailable),
+        }
+    }
+    joins.sort_by(|a: JoinRecord, b: JoinRecord| -> std.Ordering { a.first_seen.cmp(b.first_seen) })
+    .Ok(move joins)
+}
+
+// MAIL-12: after the stream confirmed the message the record says so and its notice is armed.
+priv fn confirm_stored(raw: u64, state: GateState, id: str) -> bool
+    needs { Nats, std.mem.Arena, std.sys.Clock }
+    fails { std.Malformed }
+{
+    let key: str = state_key(id)
+    acquire_key(state.locks, key)
+    defer { release_key(state.locks, key) }
+    loop (attempt: u64 = 0u64) {
+        if attempt >= 16u64 { return false }
+        match get_record<MessageRecord>(raw, "state", id)? {
+            StoreRead.Found { value, revision } => {
+                let due: Option<u64> = value.due
+                if value.stored || update_record(raw, "state", id, mark_stored(move value), revision)? {
+                    if due is .Some(at) { arm_notice(state, id, at) }
+                    return true
+                }
+            }
+            StoreRead.Missing | StoreRead.BadRecord { .. } | StoreRead.Unavailable => return false,
+        }
+        continue(attempt + 1u64)
+    }
+}
+
+// MAIL-13: answer once the message is in the recipient's box, waiting at most 1 s.
+priv fn await_in_box(raw: u64, state: GateState, name: str, id: str)
+    needs { Nats, std.mem.Arena, std.sys.Stdio, std.sys.Clock }
+    fails { std.Malformed }
+{
+    let began: u64 = std.sys.Clock.now()
+    loop {
+        if !drain_box(raw, state, name)? || box_holds(state, name, id) { return }
+        match get_record<MessageRecord>(raw, "state", id)? {
+            StoreRead.Found { value, .. } if !value.times.contains("read") => (),
+            _ => return,
+        }
+        if std.sys.Clock.now() - began >= 1_000_000_000u64 { return }
+        std.sys.Clock.sleep(std.time.millis(10i64))
+    }
+}
+
+// MAIL-12: box, record, publish with the id as duplicate key, then `stored`. MAIL-36: the box lock
+// is held from the making of the box until the stream has the message.
+priv fn deliver_message(raw: u64, state: GateState, record: MessageRecord, text: str, write: RecordWrite) -> bool
+    needs { Nats, std.mem.Arena, std.sys.Stdio, std.sys.Clock }
+    fails { std.Malformed }
+{
+    let .Some(accepted) = record.times.lookup("accepted") else { return false }
+    let to: str = record.to.clone()
+    let box_lock: str = box_key(to)
+    acquire_key(state.locks, box_lock)
+    defer { release_key(state.locks, box_lock) }
+    if !ensure_box(raw, to)? { return false }
+    let written: bool = match write {
+        RecordWrite.Keep => true,
+        RecordWrite.Create => create_record(raw, "state", record.id, record)?,
+        RecordWrite.Replace { revision } => update_record(raw, "state", record.id, record, revision)?,
+    }
+    if !written { return false }
+    let payload: StreamMessage = StreamMessage {
+        id: record.id.clone(), from: record.from.clone(), to: to.clone(), text: text.clone(),
+        reply_to: record.reply_to.clone(), depth: record.depth, sent_at: accepted.clone(),
+    }
+    if !publish_json(raw, "inbox.$to", record.id, payload)? { return false }
+    if !confirm_stored(raw, state, record.id)? { return false }
+    log_mail("message accepted", record.id, record.from, to)
+    await_in_box(raw, state, to, record.id)?
+    true
+}
+
+// MAIL-9/10: a repeat answers from the record, whatever the request says.
+priv fn repeat_send(raw: u64, state: GateState, record: MessageRecord, text: str, now_text: str) -> SendOutcome
+    needs { Nats, std.mem.Arena, std.sys.Stdio, std.sys.Clock }
+    fails { std.Malformed }
+{
+    let failed: SendOutcome = SendOutcome.Failed { error: SendError.Unavailable }
+    let first: FirstAnswer = FirstAnswer { state: record.first.state.clone(), recipient: record.first.recipient.clone() }
+    if !record.stored && !deliver_message(raw, state, record, text, RecordWrite.Keep)? { return failed }
+    if record.reply_to is .Some(parent) && !answer_original(raw, state, parent, now_text)? { return failed }
+    SendOutcome.Sent { id: record.id.clone(), first }
+}
+
+// The caller has checked the request; this runs HTTP-17 #8 to #10 and MAIL-7 to MAIL-14.
+priv fn send_store(
+    raw: u64,
+    state: GateState,
+    sender: str,
+    id: str,
+    to_input: Option<str>,
+    text: str,
+    reply_to: Option<str>,
+    answer_within_ms: Option<u64>,
+    answer_invalid: bool,
+    now_ms: u64,
+    now_text: str,
+) -> SendOutcome needs { Nats, std.mem.Arena, std.sys.Stdio, std.sys.Clock } fails { std.Malformed } {
+    let unavailable: SendOutcome = SendOutcome.Failed { error: SendError.Unavailable }
+    let send_lock: str = send_key(id)
+    acquire_key(state.locks, send_lock)
+    defer { release_key(state.locks, send_lock) }
+    // HTTP-18: the name is checked before a repeated id is looked up.
+    if reply_to.is_none() {
+        let .Some(recipient) = to_input else { return SendOutcome.Failed { error: SendError.UnknownRole } }
+        match get_record<NameRecord>(raw, "names", recipient)? {
+            StoreRead.Found { .. } => (),
+            StoreRead.Missing | StoreRead.BadRecord { .. } => return SendOutcome.Failed { error: SendError.UnknownRole },
+            StoreRead.Unavailable => return unavailable,
+        }
+    }
+    if answer_invalid { return SendOutcome.Failed { error: SendError.BadAnswer } }
+
+    let write: RecordWrite = match get_record<MessageRecord>(raw, "state", id)? {
+        StoreRead.Found { value, .. } => {
+            if value.from != sender { return SendOutcome.Failed { error: SendError.IdTaken } }
+            return repeat_send(raw, state, value, text, now_text)?
+        }
+        StoreRead.Missing => RecordWrite.Create,
+        StoreRead.BadRecord { revision } => RecordWrite.Replace { revision },
+        StoreRead.Unavailable => return unavailable,
+    }
+
+    let to: str = if to_input is .Some(recipient) { recipient.clone() } else { "" }
+    let depth: u64 = 0u64
+    if reply_to is .Some(parent) {
+        let original: MessageRecord = match get_record<MessageRecord>(raw, "state", parent)? {
+            StoreRead.Found { value, .. } => value,
+            StoreRead.Missing | StoreRead.BadRecord { .. } => return SendOutcome.Failed { error: SendError.NotFound },
+            StoreRead.Unavailable => return unavailable,
+        }
+        match check_reply(original, sender, to_input) {
+            ReplyCheck.NotParty => return SendOutcome.Failed { error: SendError.NotFound },
+            ReplyCheck.NotRecipient => return SendOutcome.Failed { error: SendError.Forbidden },
+            ReplyCheck.Notice => return SendOutcome.Failed { error: SendError.Notice },
+            ReplyCheck.WrongRecipient => return SendOutcome.Failed { error: SendError.WrongRecipient },
+            ReplyCheck.TooDeep => return SendOutcome.Failed { error: SendError.TooDeep },
+            ReplyCheck.Allowed { depth: next_depth } => {
+                to = original.from.clone()
+                depth = next_depth
+            }
+        }
+    }
+    let online: bool = match get_record<NameRecord>(raw, "names", to)? {
+        StoreRead.Found { value, .. } => name_held(value, now_ms),
+        StoreRead.Missing | StoreRead.BadRecord { .. } => false,
+        StoreRead.Unavailable => return unavailable,
+    }
+    let record: MessageRecord = new_message_record(id, sender, to, reply_to, depth, now_text, now_ms, answer_within_ms, online)
+    if !deliver_message(raw, state, record, text, write)? { return unavailable }
+    if reply_to is .Some(parent) && !answer_original(raw, state, parent, now_text)? { return unavailable }
+    SendOutcome.Sent { id: id.clone(), first: record.first }
+}
+
+// MAIL-29 to MAIL-33: the notice of message `id`, if one is still owed. True when nothing is left to
+// do for it, false to try again (MAIL-34). The notice id is derived, so a retry finds what was done.
+priv fn fire_notice(raw: u64, state: GateState, id: str, now_ms: u64, now_text: str) -> bool
+    needs { Nats, std.mem.Arena, std.sys.Stdio, std.sys.Clock }
+    fails { std.Malformed }
+{
+    let nid: str = notice_id(id)
+    let send_lock: str = send_key(nid)
+    acquire_key(state.locks, send_lock)
+    defer { release_key(state.locks, send_lock) }
+    let original: MessageRecord = match get_record<MessageRecord>(raw, "state", id)? {
+        StoreRead.Found { value, .. } => value,
+        StoreRead.Missing | StoreRead.BadRecord { .. } => return true,
+        StoreRead.Unavailable => return false,
+    }
+    // One the stream never confirmed earns no notice; a repeat of its send arms it again.
+    if original.due.is_none() || original.state == "answered" || !original.stored { return true }
+    if !notice_due(original, now_ms) { return false }
+    let online: bool = match get_record<NameRecord>(raw, "names", original.to)? {
+        StoreRead.Found { value, .. } => name_held(value, now_ms),
+        StoreRead.Missing | StoreRead.BadRecord { .. } => false,
+        StoreRead.Unavailable => return false,
+    }
+    let text: str = notice_text(id, original.to, notice_stage(original), online)
+    let fresh: MessageRecord = new_message_record(
+        nid, "hub", original.from, .Some(id.clone()), 0u64, now_text, now_ms, .None, true,
+    )
+    let sent: bool = match get_record<MessageRecord>(raw, "state", nid)? {
+        StoreRead.Found { value, .. } => value.stored || deliver_message(raw, state, value, text, RecordWrite.Keep)?,
+        StoreRead.Missing => deliver_message(raw, state, fresh, text, RecordWrite.Create)?,
+        StoreRead.BadRecord { revision } => deliver_message(raw, state, fresh, text, RecordWrite.Replace { revision })?,
+        StoreRead.Unavailable => false,
+    }
+    if !sent { return false }
+    let key: str = state_key(id)
+    acquire_key(state.locks, key)
+    defer { release_key(state.locks, key) }
+    loop (attempt: u64 = 0u64) {
+        if attempt >= 16u64 { return false }
+        match get_record<MessageRecord>(raw, "state", id)? {
+            StoreRead.Found { value, revision } => {
+                // Answered while the notice went out.
+                if value.due.is_none() { return true }
+                if update_record(raw, "state", id, mark_unanswered(move value, now_text), revision)? { return true }
+            }
+            StoreRead.Missing | StoreRead.BadRecord { .. } => return true,
+            StoreRead.Unavailable => return false,
+        }
+        continue(attempt + 1u64)
+    }
+}
+
+// HTTP-24: a register that only renews the holder writes nothing.
+priv fn log_holder(name: str, before: Option<str>, held: bool, session: str)
+    needs { std.sys.Clock, std.sys.Stdio }
+{
+    if before is .Some(previous) && previous != session { log_name("replaced", name) }
+    else if before.is_none() || !held { log_name("join", name) }
+}
+
+priv fn register_name_store(
+    raw: u64,
+    name: str,
+    session: str,
+    harness: str,
+    expires: u64,
+    last_seen: str,
+) -> NameWrite needs { Nats, std.mem.Arena, std.sys.Clock, std.sys.Stdio } fails { std.Malformed } {
+    loop (attempt: u64 = 0u64) {
+        if attempt >= 16u64 { return NameWrite.Unavailable }
+        let first: NameRecord = NameRecord {
+            session: .Some(session.clone()), harness: harness.clone(), expires,
+            last_seen: last_seen.clone(), replaced: [],
+        }
+        match get_record<NameRecord>(raw, "names", name)? {
+            StoreRead.Found { value, revision } => {
+                let before: Option<str> = value.session.clone()
+                let held: bool = name_held(value, current_ms())
+                let next = register_name(move value, session, harness, expires, last_seen)
+                if next is .None { return NameWrite.Replaced }
+                if next is .Some(entry) && update_record(raw, "names", name, entry, revision)? {
+                    log_holder(name, before, held, session)
+                    return NameWrite.Saved
+                }
+            }
+            StoreRead.Missing => if create_record(raw, "names", name, first)? {
+                log_name("join", name)
+                return NameWrite.Saved
+            },
+            // MAIL-44: a broken entry counts for nothing and is written over.
+            StoreRead.BadRecord { revision } => if update_record(raw, "names", name, first, revision)? {
+                log_name("join", name)
+                return NameWrite.Saved
+            },
+            StoreRead.Unavailable => return NameWrite.Unavailable,
+        }
+        continue(attempt + 1u64)
+    }
+}
+
+priv fn register_complete_store(
+    raw: u64,
+    state: GateState,
+    name: str,
+    session: str,
+    harness: str,
+    expires: u64,
+    last_seen: str,
+    host: Option<str>,
+    folder: Option<str>,
+) -> NameWrite needs { Nats, std.mem.Arena, std.sys.Stdio, std.sys.Clock } fails { std.Malformed } {
+    let name_lock: str = name_key(name)
+    acquire_key(state.locks, name_lock)
+    defer { release_key(state.locks, name_lock) }
+    let result: NameWrite = register_name_store(raw, name, session, harness, expires, last_seen)?
+    if result != NameWrite.Saved { return result }
+    let box_lock: str = box_key(name)
+    acquire_key(state.locks, box_lock)
+    defer { release_key(state.locks, box_lock) }
+    if !ensure_box(raw, name)? { return NameWrite.Unavailable }
+    let _journaled: bool = record_join_store(raw, name, session, harness, host, folder, last_seen)?
+    NameWrite.Saved
+}
+
+priv fn leave_name_store(raw: u64, name: str, session: str)
+    -> NameWrite needs { Nats, std.mem.Arena, std.sys.Clock, std.sys.Stdio }
+    fails { std.Malformed }
+{
+    loop (attempt: u64 = 0u64) {
+        if attempt >= 16u64 { return NameWrite.Unavailable }
+        match get_record<NameRecord>(raw, "names", name)? {
+            StoreRead.Found { value, revision } => {
+                let held: bool = value.session == .Some(session.clone())
+                let next = leave_name(move value, session)
+                if next is .None { return NameWrite.Replaced }
+                if next is .Some(entry) && update_record(raw, "names", name, entry, revision)? {
+                    if held { log_name("leave", name) }
+                    return NameWrite.Left
+                }
+            }
+            StoreRead.Missing | StoreRead.BadRecord { .. } => return NameWrite.NoEntry,
+            StoreRead.Unavailable => return NameWrite.Unavailable,
+        }
+        continue(attempt + 1u64)
+    }
+}
+
+priv fn leave_name_store_locked(raw: u64, state: GateState, name: str, session: str) -> NameWrite
+    needs { Nats, std.mem.Arena, std.sys.Clock, std.sys.Stdio } fails { std.Malformed }
+{
+    let key: str = name_key(name)
+    acquire_key(state.locks, key)
+    defer { release_key(state.locks, key) }
+    leave_name_store(raw, name, session)?
+}
+
+// MAIL-4: the caller holds the name lock for as long as it takes or reads mail.
+priv fn check_registered_session(raw: u64, name: str, session: str)
+    -> SessionCheck needs { Nats, std.mem.Arena }
+    fails { std.Malformed }
+{
+    match get_record<NameRecord>(raw, "names", name)? {
+        StoreRead.Found { value, .. } => check_session(.Some(value), session),
+        StoreRead.Missing | StoreRead.BadRecord { .. } => SessionCheck.Unregistered,
+        StoreRead.Unavailable => SessionCheck.Unavailable,
+    }
+}
+
+test "name registration and leave use revision guarded KV updates" {
+    provide { Nats, std.mem.Arena, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let out: ConnOut = ConnOut { raw: 0u64 }
+        assert Nats.connect(mut out, c"nats://127.0.0.1:14223", c"", c"") == 0i32
+        assert ensure_bucket(out.raw, "names", 604800000000000i64)?
+        assert register_name_store(out.raw, "role-register", "s1", "codex", 100u64, "t1")? == NameWrite.Saved
+        assert check_registered_session(out.raw, "role-register", "s1")? == SessionCheck.Registered
+        assert register_name_store(out.raw, "role-register", "s2", "claude", 200u64, "t2")? == NameWrite.Saved
+        assert check_registered_session(out.raw, "role-register", "s1")? == SessionCheck.Replaced
+        assert register_name_store(out.raw, "role-register", "s1", "codex", 300u64, "t3")? == NameWrite.Replaced
+        assert leave_name_store(out.raw, "role-register", "s2")? == NameWrite.Left
+        assert register_name_store(out.raw, "role-register", "s2", "claude", 400u64, "t5")? == NameWrite.Saved
+        assert register_name_store(out.raw, "role-leave", "s1", "codex", 100u64, "t1")? == NameWrite.Saved
+        assert leave_name_store(out.raw, "role-leave", "s1")? == NameWrite.Left
+        assert register_name_store(out.raw, "role-leave", "s1", "codex", 300u64, "t3")? == NameWrite.Saved
+        Nats.destroy(out.raw)
+    }
+}
+
+test "concurrent first sends with one id create one inbox delivery" {
+    provide { Nats, std.mem.Arena, std.sys.Clock.Live, std.sys.SystemStdio, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let out: ConnOut = ConnOut { raw: 0u64 }
+        assert Nats.connect(mut out, c"nats://127.0.0.1:14223", c"", c"") == 0i32
+        assert ensure_store(out.raw)?
+        let recipient: str = "role-race-send-${current_ms()}"
+        let send_id: str = "m-race-send-${current_ms()}"
+        assert register_name_store(out.raw, recipient, "session-race", "codex", 100000u64, "t0")? == NameWrite.Saved
+        let state: GateState = GateState.new()
+        defer { GateState.release(move state) }
+        let raw: u64 = out.raw
+        let (first_result, second_result) = scope {
+            let first = fork {
+                let first_state: GateState = GateState.share(state)
+                defer { GateState.release(move first_state) }
+                provide { Nats, std.mem.Arena, std.sys.Clock.Live, std.sys.SystemStdio } {
+                    send_store(raw, first_state, "alice", send_id, .Some(recipient.clone()), "first", .None, .None, false, 1000u64, "t1")?
+                }
+            }
+            let second = fork {
+                let second_state: GateState = GateState.share(state)
+                defer { GateState.release(move second_state) }
+                provide { Nats, std.mem.Arena, std.sys.Clock.Live, std.sys.SystemStdio } {
+                    send_store(raw, second_state, "alice", send_id, .Some(recipient.clone()), "second", .None, .None, false, 1000u64, "t2")?
+                }
+            }
+            let a = std.tasks.Task.join<SendOutcome, std.Malformed>(move first).ok() ?? SendOutcome.Failed { error: SendError.Unavailable }
+            let b = std.tasks.Task.join<SendOutcome, std.Malformed>(move second).ok() ?? SendOutcome.Failed { error: SendError.Unavailable }
+            (a, b)
+        }
+        assert first_result is SendOutcome.Sent { .. }
+        assert second_result is SendOutcome.Sent { .. }
+        assert held_count(state, recipient) == 1u64
+        Nats.destroy(raw)
+    }
+}
+
+test "a reply answers its parent and takes it out of the box" {
+    provide { Nats, std.mem.Arena, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let out: ConnOut = ConnOut { raw: 0u64 }
+        assert Nats.connect(mut out, c"nats://127.0.0.1:14223", c"", c"") == 0i32
+        assert ensure_store(out.raw)?
+        let alice: str = "role-alice-${current_ms()}"
+        let bob: str = "role-bob-${current_ms()}"
+        let parent: str = "m-parent-${current_ms()}"
+        let reply: str = "m-reply-${current_ms()}"
+        assert register_name_store(out.raw, bob, "session-b", "codex", 100000u64, "t0")? == NameWrite.Saved
+        let state: GateState = GateState.new()
+        defer { GateState.release(move state) }
+        assert send_store(out.raw, state, alice, parent, .Some(bob.clone()), "hello", .None, .Some(60000u64), false, 1000u64, "t1")?
+            is SendOutcome.Sent { .. }
+        assert box_holds(state, bob, parent)
+        assert send_store(out.raw, state, bob, reply, .None, "answer", .Some(parent.clone()), .None, false, 1200u64, "t2")?
+            is SendOutcome.Sent { .. }
+        assert !box_holds(state, bob, parent)
+        match get_record<MessageRecord>(out.raw, "state", parent)? {
+            StoreRead.Found { value, .. } => assert value.state == "answered" && value.due.is_none(),
+            _ => assert false,
+        }
+        Nats.destroy(out.raw)
+    }
+}
+
+test "a due notice is sent once and leaves the original unread in its box" {
+    provide { Nats, std.mem.Arena, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let out: ConnOut = ConnOut { raw: 0u64 }
+        assert Nats.connect(mut out, c"nats://127.0.0.1:14223", c"", c"") == 0i32
+        assert ensure_store(out.raw)?
+        let alice: str = "role-notice-alice-${current_ms()}"
+        let bob: str = "role-notice-bob-${current_ms()}"
+        let id: str = "m-notice-${current_ms()}"
+        assert register_name_store(out.raw, bob, "session-b", "codex", 100000u64, "t0")? == NameWrite.Saved
+        let state: GateState = GateState.new()
+        defer { GateState.release(move state) }
+        assert send_store(out.raw, state, alice, id, .Some(bob.clone()), "hello", .None, .Some(1000u64), false, 1000u64, "t1")?
+            is SendOutcome.Sent { .. }
+        assert due_notices(state, 1999u64).is_empty()
+        assert due_notices(state, 2000u64).len() == 1u64
+        assert fire_notice(out.raw, state, id, 2500u64, "t2")?
+        assert fire_notice(out.raw, state, id, 3000u64, "t3")?
+        assert held_count(state, alice) == 1u64
+        match get_record<MessageRecord>(out.raw, "state", id)? {
+            StoreRead.Found { value, .. } => assert value.state == "unanswered" && value.due.is_none(),
+            _ => assert false,
+        }
+        let .Some(unread) = take_unread(out.raw, state, bob, "t4")? else { assert false; return }
+        assert unread.len() == 1u64
+        Nats.destroy(out.raw)
+    }
+}
+
+test "read acknowledges what the box holds and a repeat is the same" {
+    provide { Nats, std.mem.Arena, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let out: ConnOut = ConnOut { raw: 0u64 }
+        assert Nats.connect(mut out, c"nats://127.0.0.1:14223", c"", c"") == 0i32
+        assert ensure_store(out.raw)?
+        let bob: str = "role-read-bob-${current_ms()}"
+        let id: str = "m-read-${current_ms()}"
+        assert register_name_store(out.raw, bob, "session-b", "codex", 100000u64, "t0")? == NameWrite.Saved
+        let state: GateState = GateState.new()
+        defer { GateState.release(move state) }
+        assert send_store(out.raw, state, "alice", id, .Some(bob.clone()), "hello", .None, .None, false, 1000u64, "t1")?
+            is SendOutcome.Sent { .. }
+        assert read_message_store(out.raw, state, "stranger", id, "t1")? is ReadOutcome.NotFound
+        assert read_message_store(out.raw, state, "alice", id, "t1")? is ReadOutcome.Forbidden
+        assert read_message_store(out.raw, state, bob, id, "t2")? == ReadOutcome.Read { id: id.clone(), state: "read" }
+        assert read_message_store(out.raw, state, bob, id, "t3")? == ReadOutcome.Read { id: id.clone(), state: "read" }
+        assert held_count(state, bob) == 0u64
+        match get_record<MessageRecord>(out.raw, "state", id)? {
+            StoreRead.Found { value, .. } => assert value.times.lookup("read") == .Some("t2"),
+            _ => assert false,
+        }
+        Nats.destroy(out.raw)
+    }
+}
+
+test "journal record strips nonce and keeps the first pair only" {
+    provide { std.sys.SystemStdio, std.sys.Clock.Live, Nats, std.mem.Arena } {
+        let out: ConnOut = ConnOut { raw: 0u64 }
+        assert Nats.connect(mut out, c"nats://127.0.0.1:14223", c"", c"") == 0i32
+        assert record_join_store(
+            out.raw, "role-journal", "stable.0123abcd", "codex", .Some("host-a"), .None, "t1",
+        )?
+        assert record_join_store(
+            out.raw, "role-journal", "stable.0123abcd", "other", .Some("host-b"), .Some("folder"), "t2",
+        )?
+        let .Ok(joins) = list_joins(out.raw)? else { assert false; return }
+        let count: u64 = 0u64
+        for join in joins.view_of() {
+            if join.name == "role-journal" {
+                count += 1u64
+                assert join.session == "stable" && join.harness == "codex"
+                assert join.host == .Some("host-a") && join.folder.is_none()
+            }
+        }
+        assert count == 1u64
+        Nats.destroy(out.raw)
+    }
+}

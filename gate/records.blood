@@ -1,0 +1,87 @@
+// JSON records persisted in the NATS state, names, and joins buckets (STO-9 to STO-11).
+namespace synod_gate
+
+@derive(std.Json)
+pub struct FirstAnswer { state: str, recipient: str }
+
+@derive(std.Json)
+pub struct MessageRecord {
+    id: str,
+    from: str,
+    to: str,
+    reply_to: Option<str>,
+    depth: u64,
+    state: str,
+    times: Map<str, str>,
+    deliveries: u64,
+    stored: bool,
+    due: Option<u64>,
+    first: FirstAnswer,
+}
+
+@derive(std.Json)
+pub struct NameRecord {
+    session: Option<str>,
+    harness: str,
+    expires: u64,
+    last_seen: str,
+    replaced: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct JoinRecord {
+    name: str,
+    session: str,
+    harness: str,
+    host: Option<str>,
+    folder: Option<str>,
+    first_seen: str,
+}
+
+@derive(std.Json)
+pub struct StreamMessage {
+    id: str,
+    from: str,
+    to: str,
+    text: str,
+    reply_to: Option<str>,
+    depth: u64,
+    sent_at: str,
+}
+
+test "stored names and messages roundtrip as JSON objects" {
+    let times: Map<str, str> = Map.new()
+    times.insert("accepted", "2026-12-27T10:00:00.000Z")
+    let message: MessageRecord = MessageRecord {
+        id: "m1",
+        from: "alice",
+        to: "bob",
+        reply_to: .None,
+        depth: 0u64,
+        state: "accepted",
+        times,
+        deliveries: 0u64,
+        stored: false,
+        due: .None,
+        first: FirstAnswer { state: "accepted", recipient: "online" },
+    }
+    let encoded = std.json.encode(message)
+    let decoded = std.json.decode<MessageRecord>(encoded)?
+    assert decoded.id == "m1"
+    assert decoded.first.recipient == "online"
+}
+
+test "state time is first reached time even after later states" {
+    let times: Map<str, str> = Map.new()
+    times.insert("accepted", "t0")
+    let record: MessageRecord = MessageRecord {
+        id: "m2", from: "a", to: "b", reply_to: .None, depth: 0u64,
+        state: "accepted", times, deliveries: 0u64, stored: true, due: .None,
+        first: FirstAnswer { state: "accepted", recipient: "online" },
+    }
+    let delivered = reach_state(move record, State.Delivered, "t1")
+    let read = reach_state(move delivered, State.Read, "t2")
+    let again = reach_state(move read, State.Delivered, "t3")
+    assert again.state == "read"
+    assert again.times.get("delivered")? == "t1"
+}

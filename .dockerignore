@@ -1,0 +1,11 @@
+# The image needs gate/ and version.txt; `--target hub` also client/ and the files installed beside the client.
+*
+!gate
+!client
+!plugin/opencode.js
+!LICENSE
+!version.txt
+gate/vendor
+**/target
+**/*.md
+**/.env*

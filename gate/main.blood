@@ -1,0 +1,219 @@
+// Gate startup wires the HTTP reactor to a deferred long-poll lane and the NATS store.
+namespace synod_gate
+
+@repr(C)
+@derive(Copy)
+pub struct ConnOut { pub raw: u64 }
+
+priv shareable extern service Nats {
+    fn connect(mut out: ConnOut, url: std.ffi.CStr, user: std.ffi.CStr, pass: std.ffi.CStr) -> i32 = "shim_connect";
+    fn destroy(raw: u64) = "shim_destroy";
+    fn connection_ready(raw: u64) -> i32 = "shim_connection_ready";
+    fn epoch(raw: u64) -> u64 = "shim_epoch";
+    fn take_async_error(raw: u64) -> i32 = "shim_take_async_error";
+    fn reopen_if_closed(raw: u64) = "shim_reopen_if_closed";
+    fn kv_ensure(raw: u64, bucket: std.ffi.CStr, ttl: i64) -> i32 = "shim_kv_ensure";
+    fn stream_exists(raw: u64, name: std.ffi.CStr) -> i32 = "shim_stream_exists";
+    fn stream_ensure(raw: u64, name: std.ffi.CStr, subject: std.ffi.CStr, max_age: i64, duplicates: i64) -> i32 = "shim_stream_ensure";
+    fn js_publish(raw: u64, subject: std.ffi.CStr, id: std.ffi.CStr, data: std.ffi.CStr) -> i32 = "shim_js_publish";
+    fn consumer_ensure(raw: u64, stream: std.ffi.CStr, durable: std.ffi.CStr, filter: std.ffi.CStr, deliver_policy: i32, ack_policy: i32, ack_wait: i64, max_ack_pending: i64, max_deliver: i64) -> i32 = "shim_consumer_ensure";
+    fn consumer_ack_pending(raw: u64, name: std.ffi.CStr) -> i64 = "shim_consumer_ack_pending";
+    fn cleanup_idle_consumer(raw: u64, name: std.ffi.CStr) -> i32 = "shim_cleanup_idle_consumer";
+    fn next(raw: u64, name: std.ffi.CStr, mut out: [u8], mut got: u64, mut ack: [u8], mut ack_got: u64, mut seq: u64) -> i32 = "shim_next";
+    fn ack(raw: u64, subject: std.ffi.CStr) = "shim_ack";
+    fn ack_confirmed(raw: u64, subject: std.ffi.CStr) = "shim_ack_confirmed";
+    fn kv_put(raw: u64, bucket: std.ffi.CStr, key: std.ffi.CStr, value: std.ffi.CStr) -> i32 = "shim_kv_put";
+    fn kv_update(raw: u64, bucket: std.ffi.CStr, key: std.ffi.CStr, value: std.ffi.CStr, revision: u64) -> i32 = "shim_kv_update";
+    fn kv_create(raw: u64, bucket: std.ffi.CStr, key: std.ffi.CStr, value: std.ffi.CStr) -> i32 = "shim_kv_create";
+    fn kv_get(raw: u64, bucket: std.ffi.CStr, key: std.ffi.CStr, mut out: [u8], mut got: u64, mut revision: u64) -> i32 = "shim_kv_get";
+    fn kv_keys(raw: u64, bucket: std.ffi.CStr) -> u64 = "shim_kv_keys";
+    fn consumer_names(raw: u64) -> u64 = "shim_consumer_names";
+    fn list_len(handle: u64) -> u64 = "shim_list_len";
+    fn list_at(handle: u64, index: u64, mut out: [u8], mut got: u64) -> i32 = "shim_list_at";
+    fn list_free(handle: u64) = "shim_list_free";
+    fn exit(code: i32) = "shim_exit";
+}
+
+// MAIL-45: the longest a stop waits for calls in flight before the process leaves anyway.
+priv const STOP_GRACE_NS: u64 = 3_500_000_000u64
+
+pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict, std.Malformed } {
+    provide { std.sys.Host } {
+        // HTTP-22: answered before any setting is read.
+        let args: Vec<str> = std.os.args()
+        if args.len() == 1u64 && args[0u64] == "--version" {
+            std.sys.Stdio.write_out("synod-gate $VERSION\n")?
+            return 0u8
+        }
+        let token: str = (std.sys.Env.var("HUB_TOKEN") ?? "").trim()
+        let nats_url: str = std.sys.Env.var("HUB_NATS_URL") ?? ""
+        let nats_pass: str = std.sys.Env.var("HUB_NATS_PASS") ?? ""
+        // HTTP-1: one line that names what is missing.
+        let missing: Vec<str> = []
+        if token.is_empty() { missing.push("HUB_TOKEN") }
+        if nats_url.is_empty() { missing.push("HUB_NATS_URL") }
+        if nats_pass.is_empty() { missing.push("HUB_NATS_PASS") }
+        if !missing.is_empty() {
+            let names: str = std.text.join(missing, ", ")
+            log_line("error", "set $names")
+            return 2u8
+        }
+        let port_text: str = std.sys.Env.var("HUB_PORT") ?? "8790"
+        let port_num: u64 = std.num.parse_u64(port_text) catch {
+            std.Malformed { .. } => {
+                log_line("error", "HUB_PORT must be a decimal port")
+                return 2u8
+            }
+            std.Overflow { .. } => {
+                log_line("error", "HUB_PORT is outside the port range")
+                return 2u8
+            }
+        }
+        if port_num == 0u64 || port_num > 65535u64 {
+            log_line("error", "HUB_PORT must be from 1 to 65535")
+            return 2u8
+        }
+        // HTTP-27: the value is not repeated, it may carry a login.
+        if !valid_nats_address(nats_url) {
+            log_line("error", "HUB_NATS_URL must be host:port with a port from 1 to 65535")
+            return 2u8
+        }
+        let nats_user: str = std.sys.Env.var("HUB_NATS_USER") ?? "hub"
+        // PRC-4: block termination signals before nats.c can create threads, which inherit this mask.
+        let signals: std.sys.SignalWatcher = std.sys.Signals.open([.Int, .Term, .Hup]) catch {
+            error => {
+                log_line("error", "gate signal setup failed: ${error.kind.message()}")
+                fail error
+            }
+        }
+        defer { signals.close() ?? () }
+        // HTTP-22: the log names the release before anything can fail on NATS.
+        log_line("info", "synod-gate $VERSION starting")
+        let full_url: str = "nats://$nats_url"
+        let raw: u64 = provide { std.mem.Arena, Nats } {
+            let url_c: std.ffi.CStr = std.ffi.CStr.from_str(full_url)?
+            let user_c: std.ffi.CStr = std.ffi.CStr.from_str(nats_user)?
+            let pass_c: std.ffi.CStr = std.ffi.CStr.from_str(nats_pass)?
+            let out: ConnOut = ConnOut { raw: 0u64 }
+            let status: i32 = Nats.connect(mut out, url_c, user_c, pass_c)
+            if status != 0i32 { 0u64 } else { out.raw }
+        }
+        if raw == 0u64 {
+            log_line("error", "HUB_NATS_URL, HUB_NATS_USER or HUB_NATS_PASS cannot be used")
+            return 2u8
+        }
+        let state: GateState = GateState.new()
+        defer { GateState.release(move state) }
+        let deferred: DeferredPolls = DeferredPolls.new()
+        defer { DeferredPolls.release(move deferred) }
+        let stop: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new<std.sync.Atomic<bool>>(std.sync.Atomic.new<bool>(false))
+        defer { std.sync.Shared.release_atomic<bool>(move stop) }
+        let done: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new<std.sync.Atomic<bool>>(std.sync.Atomic.new<bool>(false))
+        defer { std.sync.Shared.release_atomic<bool>(move done) }
+        let serve_failed: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new<std.sync.Atomic<bool>>(std.sync.Atomic.new<bool>(false))
+        defer { std.sync.Shared.release_atomic<bool>(move serve_failed) }
+        provide { Nats, std.tasks.PoolTasks, std.sys.Clock.Live } {
+            let (server, handle) = bind_gate(port_num.to_u16())?
+            defer { handle.release() }
+            let server_ok: bool = scope {
+                defer {
+                    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(stop, |flag: std.sync.Atomic<bool>| {
+                        std.sync.Atomic.store<bool>(flag, true, std.sync.Ordering.Release)
+                    })
+                }
+                let signals_task = fork {
+                    provide { std.sys.Signals.Live, Nats, std.sys.Clock.Live } {
+                        match (try std.sys.Signals.open([.Int, .Term, .Hup])) {
+                            .Ok(watcher) => {
+                                let watched_handle: http.ServerHandle = handle.share()
+                                while !std.sync.Shared.with<std.sync.Atomic<bool>, bool>(stop, |flag: std.sync.Atomic<bool>| -> bool {
+                                    std.sync.Atomic.load<bool>(flag, std.sync.Ordering.Acquire)
+                                }) {
+                                    let signal: Option<std.sys.Signal> = std.sys.Signals.wait(watcher, Option.Some(100_000_000u64)) catch { std.sys.IoError { .. } => Option.None }
+                                    if signal is Option.Some(_) {
+                                        watched_handle.shutdown()
+                                        // A call that hangs on a silent server must not hold the exit; the store keeps all.
+                                        let began: u64 = std.sys.Clock.now()
+                                        while !std.sync.Shared.with<std.sync.Atomic<bool>, bool>(done, |flag: std.sync.Atomic<bool>| -> bool {
+                                            std.sync.Atomic.load<bool>(flag, std.sync.Ordering.Acquire)
+                                        }) {
+                                            if std.sys.Clock.now() - began >= STOP_GRACE_NS { Nats.exit(0i32) }
+                                            std.sys.Clock.sleep(std.time.millis(20i64))
+                                        }
+                                        break
+                                    }
+                                }
+                                watcher.close() catch { std.sys.IoError { .. } => () }
+                                watched_handle.release()
+                            }
+                            .Err(_) => (),
+                        }
+                    }
+                }
+                let polls_task = fork {
+                    provide { std.mem.Arena, std.sys.Clock.Live, std.sys.SystemStdio } {
+                        run_deferred_polls(raw, DeferredPolls.share(deferred), GateState.share(state), stop)
+                    }
+                }
+                let background_task = fork {
+                    provide { Nats, std.mem.Arena, std.sys.Clock.Live, std.sys.SystemStdio } {
+                        background_run(raw, GateState.share(state), stop)
+                    }
+                }
+                let alive_task = fork {
+                    provide { std.sys.Clock.Live, std.sys.SystemStdio } { run_alive(stop) }
+                }
+                let gate_deferred: DeferredPolls = DeferredPolls.share(deferred)
+                let gate_state: GateState = GateState.share(state)
+                let closing: DeferredPolls = DeferredPolls.share(deferred)
+                provide { Gate(token, raw, move gate_state, move closing), DeferredLane.Live(DeferredPolls.lane(move gate_deferred, token)), std.mem.Arena, std.sys.Host, http.SseHub.None, http.Ticker.None, http.PipeLane.None } {
+                    server.run() catch {
+                        std.sys.IoError { .. } => std.sync.Shared.with<std.sync.Atomic<bool>, ()>(serve_failed, |flag: std.sync.Atomic<bool>| { std.sync.Atomic.store<bool>(flag, true, std.sync.Ordering.Release) }),
+                        _ => std.sync.Shared.with<std.sync.Atomic<bool>, ()>(serve_failed, |flag: std.sync.Atomic<bool>| { std.sync.Atomic.store<bool>(flag, true, std.sync.Ordering.Release) }),
+                    }
+                }
+                std.sync.Shared.with<std.sync.Atomic<bool>, ()>(stop, |flag: std.sync.Atomic<bool>| {
+                    std.sync.Atomic.store<bool>(flag, true, std.sync.Ordering.Release)
+                })
+                polls_task.join_ok()
+                background_task.join_ok()
+                alive_task.join_ok()
+                Nats.destroy(raw)
+                std.sync.Shared.with<std.sync.Atomic<bool>, ()>(done, |flag: std.sync.Atomic<bool>| {
+                    std.sync.Atomic.store<bool>(flag, true, std.sync.Ordering.Release)
+                })
+                signals_task.join_ok()
+                let failed: bool = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(serve_failed, |flag: std.sync.Atomic<bool>| -> bool {
+                    std.sync.Atomic.load<bool>(flag, std.sync.Ordering.Acquire)
+                })
+                !failed
+            }
+            if !server_ok { return 1u8 }
+        }
+        0u8
+    }
+}
+
+/// Retries brief address reuse after a rapid SIGKILL restart (MAIL-46).
+priv fn bind_gate(port: u16) -> (http.BoundServer, http.ServerHandle)
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError }
+{
+    loop (attempt: u64 = 0u64) {
+        match (try http.BoundServer.bind(http.ServerConfig {
+            port,
+            max_conns: 1_024u64,
+            config: http.Config { idle_ms: 60_000u64, write_ms: 60_000u64 },
+            drain_ms: 1_000u64,
+            tick_ms: .Some(20u64),
+        })) {
+            .Ok(pair) => break pair,
+            .Err(error) => {
+                if attempt < 20u64 && error.kind is std.sys.IoKind.Other { code } && code == std.os.EADDRINUSE {
+                    std.sys.Clock.sleep(std.time.millis(50i64))
+                    continue(attempt + 1u64)
+                }
+                fail error
+            },
+        }
+    }
+}

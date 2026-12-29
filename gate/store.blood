@@ -1,0 +1,183 @@
+// Typed access to the NATS bridge; per-key serialization belongs to its callers.
+namespace synod_gate
+
+@derive(Copy)
+priv enum StoreRead<T> { Found { value: T, revision: u64 }, Missing, BadRecord { revision: u64 }, Unavailable }
+
+priv enum NextMessage { Message { body: str, ack: str, seq: u64 }, Empty, Unusable, NoConsumer, Unavailable }
+
+priv const STREAM_MAX_AGE_NS: i64 = 604800000000000i64
+priv const STATE_TTL_NS: i64 = 691200000000000i64
+priv const NAMES_TTL_NS: i64 = 604800000000000i64
+priv const DUPLICATE_WINDOW_NS: i64 = 3600000000000i64
+
+priv fn connection_ready(raw: u64) -> bool needs { Nats } {
+    raw != 0u64 && Nats.connection_ready(raw) == 1i32
+}
+
+// STO-4: what exists is used as it is, what is missing is made.
+priv fn ensure_store(raw: u64) -> bool needs { Nats, std.mem.Arena } fails { std.Malformed } {
+    if !ensure_stream(raw, "INBOX", "inbox.*", STREAM_MAX_AGE_NS, DUPLICATE_WINDOW_NS)? { return false }
+    if !ensure_bucket(raw, "state", STATE_TTL_NS)? { return false }
+    ensure_bucket(raw, "names", NAMES_TTL_NS)?
+}
+
+// MAIL-43: .Some(false) when the stream or a bucket of records is gone, .None when that cannot be told.
+priv fn store_kept(raw: u64) -> Option<bool> needs { Nats, std.mem.Arena } fails { std.Malformed } {
+    let streams: [str; 3] = ["INBOX", "KV_state", "KV_names"]
+    for i in 0u64..3u64 {
+        let name: std.ffi.CStr = std.ffi.CStr.from_str(streams[i])?
+        let found: i32 = Nats.stream_exists(raw, name)
+        if found == 0i32 { return .Some(false) }
+        if found != 1i32 { return .None }
+    }
+    .Some(true)
+}
+
+priv fn ensure_stream(raw: u64, name: str, subject: str, max_age_ns: i64, duplicate_ns: i64) -> bool
+    needs { Nats, std.mem.Arena }
+    fails { std.Malformed }
+{
+    let c_name: std.ffi.CStr = std.ffi.CStr.from_str(name)?
+    let c_subject: std.ffi.CStr = std.ffi.CStr.from_str(subject)?
+    Nats.stream_ensure(raw, c_name, c_subject, max_age_ns, duplicate_ns) == 0i32
+}
+
+priv fn ensure_bucket(raw: u64, bucket: str, ttl_ns: i64) -> bool
+    needs { Nats, std.mem.Arena }
+    fails { std.Malformed }
+{
+    let c_bucket: std.ffi.CStr = std.ffi.CStr.from_str(bucket)?
+    Nats.kv_ensure(raw, c_bucket, ttl_ns) == 0i32
+}
+
+// STO-6: deliver all, explicit acknowledgement, redelivery after five seconds, without a limit.
+priv fn ensure_box(raw: u64, name: str) -> bool needs { Nats, std.mem.Arena } fails { std.Malformed } {
+    let c_stream: std.ffi.CStr = std.ffi.CStr.from_str("INBOX")?
+    let c_durable: std.ffi.CStr = std.ffi.CStr.from_str(name)?
+    let subject: str = "inbox.$name"
+    let c_filter: std.ffi.CStr = std.ffi.CStr.from_str(subject)?
+    Nats.consumer_ensure(raw, c_stream, c_durable, c_filter, 0i32, 0i32, 5_000_000_000i64, 10_000i64, -1i64) == 0i32
+}
+
+priv fn next_message(raw: u64, name: str) -> NextMessage needs { Nats, std.mem.Arena } fails { std.Malformed } {
+    let c_name: std.ffi.CStr = std.ffi.CStr.from_str(name)?
+    let out: [u8; 65536] = [0u8; 65536]
+    let ack_bytes: [u8; 512] = [0u8; 512]
+    let got: u64 = 0u64
+    let ack_got: u64 = 0u64
+    let seq: u64 = 0u64
+    let status: i32 = Nats.next(raw, c_name, mut out, mut got, mut ack_bytes, mut ack_got, mut seq)
+    if status == 1i32 { return NextMessage.Empty }
+    if status == 3i32 { return NextMessage.NoConsumer }
+    if status != 0i32 || got > out.len() || ack_got > ack_bytes.len() { return NextMessage.Unavailable }
+    let ack: str = std.text.from_utf8_slice(ack_bytes[0u64..ack_got])?
+    let body: str = std.text.from_utf8_slice(out[0u64..got]) catch {
+        std.Malformed { .. } => {
+            ack_message(raw, ack)
+            return NextMessage.Unusable
+        }
+    }
+    NextMessage.Message { body, ack, seq }
+}
+
+priv fn ack_message(raw: u64, subject: str) needs { Nats, std.mem.Arena } {
+    let c_subject: std.ffi.CStr = std.ffi.CStr.from_str(subject) catch { std.Malformed { .. } => return }
+    Nats.ack(raw, c_subject)
+}
+
+priv fn confirm_ack(raw: u64, subject: str) needs { Nats, std.mem.Arena } {
+    let c_subject: std.ffi.CStr = std.ffi.CStr.from_str(subject) catch { std.Malformed { .. } => return }
+    Nats.ack_confirmed(raw, c_subject)
+}
+
+priv fn publish_json<T: std.Json>(raw: u64, subject: str, id: str, value: T) -> bool
+    needs { Nats, std.mem.Arena }
+    fails { std.Malformed }
+{
+    let c_subject: std.ffi.CStr = std.ffi.CStr.from_str(subject)?
+    let c_id: std.ffi.CStr = std.ffi.CStr.from_str(id)?
+    let encoded: str = std.json.encode(value)
+    let c_data: std.ffi.CStr = std.ffi.CStr.from_str(encoded)?
+    Nats.js_publish(raw, c_subject, c_id, c_data) == 0i32
+}
+
+priv fn put_record<T: std.Json>(raw: u64, bucket: str, key: str, value: T) -> bool
+    needs { Nats, std.mem.Arena }
+    fails { std.Malformed }
+{
+    let c_bucket: std.ffi.CStr = std.ffi.CStr.from_str(bucket)?
+    let c_key: std.ffi.CStr = std.ffi.CStr.from_str(key)?
+    let encoded: str = std.json.encode(value)
+    let c_value: std.ffi.CStr = std.ffi.CStr.from_str(encoded)?
+    Nats.kv_put(raw, c_bucket, c_key, c_value) == 0i32
+}
+
+priv fn update_record<T: std.Json>(raw: u64, bucket: str, key: str, value: T, revision: u64) -> bool
+    needs { Nats, std.mem.Arena }
+    fails { std.Malformed }
+{
+    let c_bucket: std.ffi.CStr = std.ffi.CStr.from_str(bucket)?
+    let c_key: std.ffi.CStr = std.ffi.CStr.from_str(key)?
+    let encoded: str = std.json.encode(value)
+    let c_value: std.ffi.CStr = std.ffi.CStr.from_str(encoded)?
+    Nats.kv_update(raw, c_bucket, c_key, c_value, revision) == 0i32
+}
+
+priv fn create_record<T: std.Json>(raw: u64, bucket: str, key: str, value: T) -> bool
+    needs { Nats, std.mem.Arena }
+    fails { std.Malformed }
+{
+    let c_bucket: std.ffi.CStr = std.ffi.CStr.from_str(bucket)?
+    let c_key: std.ffi.CStr = std.ffi.CStr.from_str(key)?
+    let encoded: str = std.json.encode(value)
+    let c_value: std.ffi.CStr = std.ffi.CStr.from_str(encoded)?
+    Nats.kv_create(raw, c_bucket, c_key, c_value) == 0i32
+}
+
+priv fn get_record<T: std.Json>(raw: u64, bucket: str, key: str) -> StoreRead<T>
+    needs { Nats, std.mem.Arena }
+    fails { std.Malformed }
+{
+    let c_bucket: std.ffi.CStr = std.ffi.CStr.from_str(bucket)?
+    let c_key: std.ffi.CStr = std.ffi.CStr.from_str(key)?
+    let out: [u8; 65536] = [0u8; 65536]
+    let got: u64 = 0u64
+    let revision: u64 = 0u64
+    let status: i32 = Nats.kv_get(raw, c_bucket, c_key, mut out, mut got, mut revision)
+    if status == 1i32 { return StoreRead.Missing }
+    if status != 0i32 || got > out.len() { return StoreRead.Unavailable }
+    let text: str = std.text.from_utf8_slice(out[0u64..got]) catch {
+        std.Malformed { .. } => return StoreRead.BadRecord { revision }
+    }
+    let value: T = std.json.decode<T>(text) catch { std.json.Bad { .. } => return StoreRead.BadRecord { revision } }
+    StoreRead.Found { value, revision }
+}
+
+// Reads a list handle of the bridge to the end and frees it.
+priv fn take_list(handle: u64) -> Option<Vec<str>> needs { Nats } {
+    if handle == 0u64 { return .None }
+    defer { Nats.list_free(handle) }
+    let items: Vec<str> = []
+    for i in 0u64..Nats.list_len(handle) {
+        let out: [u8; 2048] = [0u8; 2048]
+        let got: u64 = 0u64
+        // A key too long to be one of ours is skipped.
+        if Nats.list_at(handle, i, mut out, mut got) != 0i32 || got > out.len() { continue }
+        let item: str = std.text.from_utf8_slice(out[0u64..got]) catch { std.Malformed { .. } => continue }
+        items.push(item)
+    }
+    .Some(move items)
+}
+
+priv fn list_keys(raw: u64, bucket: str) -> Option<Vec<str>>
+    needs { Nats, std.mem.Arena }
+    fails { std.Malformed }
+{
+    let c_bucket: std.ffi.CStr = std.ffi.CStr.from_str(bucket)?
+    take_list(Nats.kv_keys(raw, c_bucket))
+}
+
+priv fn list_boxes(raw: u64) -> Option<Vec<str>> needs { Nats } {
+    take_list(Nats.consumer_names(raw))
+}

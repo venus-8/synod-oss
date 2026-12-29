@@ -1,0 +1,139 @@
+namespace hub
+
+pub struct Reply {
+    pub status: u16,
+    pub body: str,
+    pub error: str,
+    pub message: str,
+}
+
+@derive(std.Json)
+struct ErrorBody {
+    error: str = "",
+    message: str = "",
+}
+
+priv fn url_base(raw: str) -> str {
+    let value = raw.trim()
+    let end = value.len()
+    let root_len = loop (n: u64 = end) {
+        if n == 0 || value.byte(n - 1) != '/' { break n }
+        continue(n - 1)
+    }
+    value[0..root_len].clone()
+}
+
+priv fn token(s: Settings) -> Result<str, str> needs { std.sys.Fs } {
+    let content = try { std.sys.Fs.read_text(s.token_file)? } catch {
+        std.sys.IoError { .. } => return .Err("no hub token in ${s.token_file}"),
+        std.Malformed { .. } => return .Err("no hub token in ${s.token_file}"),
+    }
+    let value = content.trim()
+    if value.is_empty() { return .Err("no hub token in ${s.token_file}") }
+    .Ok(value)
+}
+
+pub fn require_token(s: Settings) -> Result<(), str> needs { std.sys.Fs } {
+    match token(s) { .Ok(_) => .Ok(()), .Err(message) => .Err(message) }
+}
+
+priv fn bad_answer(url: str, status: u16) -> Reply {
+    Reply { status, body: "", error: "bad_answer", message: "${url} answered ${status} without JSON." }
+}
+
+priv fn valid_object(body: str) -> bool {
+    match try std.json.decode<ErrorBody>(body) {
+        .Ok(_) => {
+            try { std.json.Cursor.new(body).kind()? is .Object } catch { std.json.Bad { .. } => false }
+        },
+        .Err(_) => false,
+    }
+}
+
+// CLI-2..9: reread the token for each request and collapse transport/proxy-shaped failures.
+pub fn call(
+    s: Settings,
+    name: Option<str>,
+    method: http.Method,
+    path: str,
+    body: Option<str>,
+    timeout_ms: u64,
+) -> Reply needs { http.Client, std.sys.Fs } {
+    let base = url_base(s.url)
+    let url = "${base}$path"
+    let bearer = match token(s) { .Ok(value) => value, .Err(message) => return Reply { status: 0, body: "", error: "no_token", message } }
+    let request: Result<http.ClientRequest, http.InvalidHeader> = try {
+        let request = http.ClientRequest.new(method, url.clone())
+            .with_header("Authorization", "Bearer $bearer")?
+        let request = match name {
+            .Some(value) => request.with_header("X-Synod-Name", value)?,
+            .None => request,
+        }
+        let request = match body {
+            .Some(value) => request.with_json_body(value),
+            .None => request,
+        }
+        .Ok(request.with_timeout(http.ClientTimeout {
+            connect_ms: timeout_ms,
+            headers_ms: timeout_ms,
+            total_ms: timeout_ms,
+            idle_ms: timeout_ms,
+        }))
+    } catch { err => .Err(err) }
+    let req = match request {
+        .Ok(req) => req,
+        .Err(_) => return Reply { status: 0, body: "", error: "bad_answer", message: "${url} answered 0 without JSON." },
+    }
+    let fetched: Result<(u16, str), http.ClientError> = try {
+        let response = http.Client.execute(req)?
+        let status = response.status
+        let text = match try response.text() {
+            .Ok(value) => value,
+            .Err(_) => "",
+        }
+        .Ok((status, text.replace(bearer, "[redacted]")))
+    } catch { err => .Err(err) }
+    match fetched {
+        .Err(_) => Reply { status: 0, body: "", error: "unreachable", message: "The hub at ${base} did not answer." },
+        .Ok((status, text)) => {
+            if !valid_object(text) {
+                if status == 200u16 {
+                    Reply { status: 0, body: "", error: "bad_answer", message: "${base} answered 200 without JSON." }
+                } else { bad_answer(base, status) }
+            } else {
+                Reply { status, body: text, error: "", message: "" }
+            }
+        },
+    }
+}
+
+pub fn gate_error(reply: Reply) -> str {
+    if reply.error.is_empty() {
+        match try std.json.decode<ErrorBody>(reply.body) {
+            .Ok(problem) => "${problem.error}: ${problem.message}",
+            .Err(_) => "bad_answer: ${reply.body}",
+        }
+    } else if reply.error == "no_token" {
+        reply.message.clone()
+    } else {
+        "${reply.error}: ${reply.message}"
+    }
+}
+
+test "CLI-3 keeps a URL prefix while removing terminal slashes" {
+    assert url_base(" https://example.invalid/root/api/// ") == "https://example.invalid/root/api"
+    assert url_base("http://[::1]:8790/") == "http://[::1]:8790"
+}
+
+test "CLI-7 and CLI-9 distinguish pages from JSON objects" {
+    assert !valid_object("not json")
+    assert !valid_object("[]")
+    assert valid_object("{\"error\":\"no\"}")
+    assert !valid_object("{")
+    assert !valid_object("{\"error\":")
+    assert valid_object("{\"error\":\"short\",\"message\":\"secret\"}")
+    let reply = bad_answer("https://example.invalid/root", 502u16)
+    assert reply.status == 502u16
+    assert reply.error == "bad_answer"
+    assert reply.message == "https://example.invalid/root answered 502 without JSON."
+}

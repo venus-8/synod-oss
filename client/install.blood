@@ -1,0 +1,761 @@
+// `hub install` and `hub uninstall`: one downloaded binary puts itself, its settings and the harness
+// hooks in place. A person's harness settings are edited by splicing (jsonedit.blood), never rewritten.
+namespace hub
+
+const INSTALL_USAGE: str = "usage: hub install [--url <url>]   (the token comes on standard input, never as an argument)\n       hub uninstall"
+
+@derive(Copy)
+pub enum StepState { Done, Present, Skipped, Failed }
+
+// One line of the output; `extra` is what a person has to add by hand, printed under it.
+pub struct Step {
+    pub name: str,
+    pub state: StepState,
+    pub detail: str,
+    pub extra: str = "",
+}
+
+pub struct SetupReport { pub text: str, pub failed: bool }
+
+priv fn step(name: str, state: StepState, detail: str) -> Step {
+    Step { name: name.clone(), state, detail: detail.clone() }
+}
+
+priv fn report(steps: Vec<Step>) -> SetupReport {
+    let lines: Vec<str> = []
+    let failed = false
+    for entry in steps {
+        let state = match entry.state {
+            StepState.Done => "done",
+            StepState.Present => "already there",
+            StepState.Skipped => "skipped",
+            StepState.Failed => { failed = true; "failed" },
+        }
+        lines.push("${entry.name}: ${state}: ${entry.detail}")
+        if !entry.extra.is_empty() { lines.push(entry.extra.clone()) }
+    }
+    SetupReport { text: std.text.join(lines, "\n"), failed }
+}
+
+priv fn present(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { _ => false }
+}
+
+priv fn is_link(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.lstat(path)?.kind is std.sys.FileKind.Symlink } catch { _ => false }
+}
+
+priv fn on_path(program: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    std.sys.which(program, std.sys.WhichMode.AllowScripts) is .Some(_)
+}
+
+// The permission bits of the file a path leads to; `fallback` for one that is not there yet.
+priv fn mode_of(path: str, fallback: u32) -> u32 needs { std.sys.Fs } {
+    let real = try { std.sys.Fs.resolve(path)? } catch { _ => return fallback }
+    try { (std.sys.Fs.stat(real)?.mode & 511u16).to_u32() } catch { _ => fallback }
+}
+
+// Atomic replacement with exactly these permission bits, whatever the umask is.
+priv fn replace_file(path: str, content: [u8], mode: u32) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let staged = try { std.sys.AtomicFile.create(path, 384u32)? } catch { _ => return false }
+    let written: bool = try {
+        std.sys.AtomicFile.write_all(staged, content)?
+        std.os.fchmod(std.sys.AtomicFile.borrow_fd(staged).raw_fd(), mode)?
+        true
+    } catch { _ => false }
+    if !written {
+        std.sys.AtomicFile.abort(move staged)
+        return false
+    }
+    try { std.sys.AtomicFile.commit(move staged)?; true } catch { _ => false }
+}
+
+priv fn replace_text(path: str, content: str, mode: u32) -> bool needs { std.sys.Fs, std.os.Libc } {
+    replace_file(path, std.bytes.of_str(content).view_of(), mode)
+}
+
+priv fn parent_of(path: str) -> str {
+    let slash: u64 = 0u64
+    for i in 0..path.len() { if path.byte(i) == '/' { slash = i } }
+    if slash == 0u64 { return "/" }
+    path[0u64..slash].clone()
+}
+
+priv fn make_folder(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.make_dir_all(path)?; true } catch { _ => false }
+}
+
+// CLI-30: the folder of the address and the token is the account's alone, also when it existed.
+priv fn private_folder(path: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    if !present(path.clone()) {
+        if !make_folder(parent_of(path.clone())) { return false }
+        let _ = try { std.sys.Fs.create_dir_mode(path.clone(), 448u32)? } catch { _ => () }
+    }
+    let fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Read, 0u32)? } catch { _ => return false }
+    let done: bool = try { std.os.fchmod(fd.borrow().raw_fd(), 448u32)?; true } catch { _ => false }
+    let _ = try { std.sys.Fs.close(move fd)? } catch { _ => () }
+    done
+}
+
+priv fn file_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch { _ => .None }
+}
+
+// One line of a private settings file of ours (address or token).
+priv fn private_line(name: str, path: str, value: str, shown: str) -> Step needs { std.sys.Fs, std.os.Libc } {
+    let wanted = "${value}\n"
+    if file_text(path.clone()) is .Some(current) && current == wanted && mode_of(path.clone(), 0u32) == 384u32 {
+        return step(name, StepState.Present, shown)
+    }
+    if !private_folder(parent_of(path.clone())) { return step(name, StepState.Failed, "cannot make the private folder of ${path}") }
+    if !replace_text(path.clone(), wanted, 384u32) { return step(name, StepState.Failed, "cannot write ${path}") }
+    step(name, StepState.Done, shown)
+}
+
+priv fn file_bytes(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read(path)?) } catch { _ => .None }
+}
+
+priv fn program_step(s: Settings) -> Step needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let target = path_join(s.root.clone(), "hub")
+    let executable = try { std.sys.Process.self_path()? } catch { _ => return step("program", StepState.Failed, "cannot find the running program") }
+    let .Some(mine) = file_bytes(executable) else { return step("program", StepState.Failed, "cannot read the running program") }
+    if file_bytes(target.clone()) is .Some(installed) && installed == mine && mode_of(target.clone(), 0u32) == 493u32 && !is_link(target.clone()) {
+        return step("program", StepState.Present, target)
+    }
+    if !make_folder(s.root.clone()) || !replace_file(target.clone(), mine.view_of(), 493u32) {
+        return step("program", StepState.Failed, "cannot write ${target}")
+    }
+    step("program", StepState.Done, target)
+}
+
+// ---- Claude Code ----
+
+priv fn hook_text(hook: Node) -> str {
+    let out: str = ""
+    if member(hook.clone(), "command") is .Some(command) { out.push(command.text) }
+    if member(hook, "args") is .Some(list) {
+        for item in list.items {
+            out.push(" ")
+            out.push(item.text)
+        }
+    }
+    out
+}
+
+// CLD-22: the hooks of this client, and those of the removed Bun adapter.
+priv fn our_hook(hook: Node) -> bool {
+    let text = hook_text(hook)
+    let client = (text.contains("hub\" claude-start") || text.contains("hub\" claude-wait") || text.contains("hub claude-start") || text.contains("hub claude-wait") || text.contains("hub' claude-start") || text.contains("hub' claude-wait") || text.contains("hub\" codex-start")) && (text.contains("HUB_ROOT") || text.contains("synod"))
+    client || text.contains("adapters/claude.ts") && text.contains("synod")
+}
+
+// Our hooks of a settings document, one "event<tab>hook" line each, without the layout.
+priv fn our_hooks(src: str, root: Node) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(hooks) = member(root, "hooks") else { return out }
+    for event in hooks.members {
+        for group in event.value.items {
+            let .Some(list) = member(group.clone(), "hooks") else { continue }
+            for hook in list.items {
+                if our_hook(hook.clone()) { out.push("${event.key}\t${compact_json(src[hook.start..hook.end].clone())}") }
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+// Removes the first of our hooks, with the group and the event it leaves empty. An event of `keep`
+// stays, so that a replaced hook keeps the event's place in the file.
+priv fn remove_one_hook(src: str, keep: Vec<str>) -> Option<str> {
+    let .Some(root) = parse_document(src.clone(), false) else { return .None }
+    let .Some(at) = member_index(root.clone(), "hooks") else { return .None }
+    let hooks = root.members[at].value.clone()
+    for e in 0..hooks.members.len() {
+        let event = hooks.members[e].value.clone()
+        for g in 0..event.items.len() {
+            let .Some(list) = member(event.items[g].clone(), "hooks") else { continue }
+            for h in 0..list.items.len() {
+                if !our_hook(list.items[h].clone()) { continue }
+                if list.items.len() > 1u64 { return .Some(remove_element(src, list, h, false)) }
+                let key = hooks.members[e].key.clone()
+                if event.items.len() > 1u64 || keep.contains(key) { return .Some(remove_element(src, event, g, false)) }
+                if hooks.members.len() > 1u64 || keep.len() > 0u64 { return .Some(remove_element(src, hooks, e, false)) }
+                return .Some(remove_element(src, root, at, false))
+            }
+        }
+    }
+    .None
+}
+
+priv fn without_our_hooks(src: str, keep: Vec<str>) -> str {
+    let current: str = src.clone()
+    while true {
+        let .Some(next) = remove_one_hook(current.clone(), keep.clone()) else { break }
+        current = next
+    }
+    current.clone()
+}
+
+priv fn add_member(src: str, container: Node, key: str, value: str) -> str {
+    append_element(src, container, "${std.json.encode(key)}: ${value}")
+}
+
+// Appends our groups, one at a time, making `hooks` and the event where they are missing.
+priv fn with_our_hooks(src: str) -> Option<str> {
+    let shipped = CLAUDE_SETTINGS.clone()
+    let .Some(ours) = parse_document(shipped.clone(), false) else { return .None }
+    let .Some(wanted) = member(ours, "hooks") else { return .None }
+    let current: str = src.clone()
+    for event in wanted.members {
+        for group in event.value.items {
+            let .Some(root) = parse_document(current.clone(), false) else { return .None }
+            if !is_object(root.clone()) { return .None }
+            let .Some(hooks) = member(root.clone(), "hooks") else {
+                current = add_member(current.clone(), root, "hooks", "{}")
+                let .Some(again) = parse_document(current.clone(), false) else { return .None }
+                let .Some(empty) = member(again, "hooks") else { return .None }
+                current = add_member(current.clone(), empty, event.key.clone(), "[]")
+                current = add_group(current.clone(), event.key.clone(), shipped.clone(), group.clone())?
+                continue
+            }
+            if !is_object(hooks.clone()) { return .None }
+            if member(hooks.clone(), event.key.clone()) is .None {
+                current = add_member(current.clone(), hooks, event.key.clone(), "[]")
+            }
+            current = add_group(current.clone(), event.key.clone(), shipped.clone(), group.clone())?
+        }
+    }
+    .Some(current.clone())
+}
+
+priv fn add_group(src: str, event: str, shipped: str, group: Node) -> Option<str> {
+    let .Some(root) = parse_document(src.clone(), false) else { return .None }
+    let .Some(hooks) = member(root, "hooks") else { return .None }
+    let .Some(list) = member(hooks, event) else { return .None }
+    if !is_array(list.clone()) { return .None }
+    let element = render(shipped, group, child_indent(src.clone(), list.clone()), indent_unit(src.clone()))
+    .Some(append_element(src, list, element))
+}
+
+priv fn shipped_hooks() -> Vec<str> {
+    let shipped = CLAUDE_SETTINGS.clone()
+    match parse_document(shipped.clone(), false) {
+        .Some(root) => our_hooks(shipped, root),
+        .None => Vec<str>.new(),
+    }
+}
+
+priv fn events_of(lines: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in lines { out.push(line.split("\t").get_cloned(0u64) ?? "") }
+    out
+}
+
+// The settings text to edit: `{}` for a file that is not there or is empty, nothing for one that
+// cannot be read.
+priv fn settings_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    if !present(path.clone()) { return .Some("{}\n") }
+    let .Some(raw) = file_text(path) else { return .None }
+    if raw.trim().is_empty() { return .Some("{}\n") }
+    .Some(raw)
+}
+
+priv fn claude_install(s: Settings) -> Step needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let name = "Claude Code"
+    if !present(s.claude_config_dir.clone()) && !on_path("claude") {
+        return step(name, StepState.Skipped, "not found: no ${s.claude_config_dir} and no claude on PATH")
+    }
+    let path = path_join(s.claude_config_dir.clone(), "settings.json")
+    let link = is_link(path.clone())
+    let text = settings_text(path.clone())
+    if text is .None && link {
+        return Step { name, state: StepState.Skipped, detail: "${path} is a symbolic link and is not written through; add these hooks in the file it leads to:", extra: CLAUDE_SETTINGS.clone() }
+    }
+    let .Some(before) = text else { return step(name, StepState.Failed, "cannot read ${path}; left as it was") }
+    let .Some(root) = parse_document(before.clone(), false) else { return step(name, StepState.Failed, "${path} does not parse as JSON; left as it was") }
+    if !is_object(root.clone()) { return step(name, StepState.Failed, "${path} does not hold a JSON object; left as it was") }
+    let wanted = shipped_hooks()
+    let found = our_hooks(before.clone(), root)
+    if found == wanted { return step(name, StepState.Present, "hooks in ${path}") }
+    if link {
+        return Step { name, state: StepState.Skipped, detail: "${path} is a symbolic link and is not written through; add these hooks in the file it leads to:", extra: CLAUDE_SETTINGS.clone() }
+    }
+    let stripped = without_our_hooks(before.clone(), events_of(wanted))
+    let .Some(after) = with_our_hooks(stripped) else { return step(name, StepState.Failed, "`hooks` of ${path} has another shape than Claude Code's; left as it was") }
+    if !make_folder(s.claude_config_dir.clone()) || !replace_text(path.clone(), after, mode_of(path.clone(), 384u32)) {
+        return step(name, StepState.Failed, "cannot write ${path}")
+    }
+    let replaced = if found.is_empty() { "hooks added to ${path}" } else { "older hooks replaced in ${path}" }
+    step(name, StepState.Done, replaced)
+}
+
+priv fn claude_uninstall(s: Settings) -> Step needs { std.sys.Fs, std.os.Libc } {
+    let name = "Claude Code"
+    let path = path_join(s.claude_config_dir.clone(), "settings.json")
+    if !present(path.clone()) { return step(name, StepState.Skipped, "no ${path}") }
+    let .Some(before) = file_text(path.clone()) else { return step(name, StepState.Failed, "cannot read ${path}; left as it was") }
+    if before.trim().is_empty() { return step(name, StepState.Skipped, "no hooks of synod in ${path}") }
+    let .Some(root) = parse_document(before.clone(), false) else { return step(name, StepState.Failed, "${path} does not parse as JSON; left as it was") }
+    if our_hooks(before.clone(), root).is_empty() { return step(name, StepState.Skipped, "no hooks of synod in ${path}") }
+    if is_link(path.clone()) { return step(name, StepState.Skipped, "${path} is a symbolic link; remove the hooks that run hub in the file it leads to") }
+    let after = without_our_hooks(before, Vec<str>.new())
+    if !replace_text(path.clone(), after, mode_of(path.clone(), 384u32)) { return step(name, StepState.Failed, "cannot write ${path}") }
+    step(name, StepState.Done, "hooks removed from ${path}")
+}
+
+// ---- Codex ----
+
+// CDX-11: the same string in every version, so that an upgrade needs no new approval on Codex's screen.
+const CODEX_COMMAND: str = "/bin/sh -c 'exec \"$${HUB_ROOT:-$$HOME/.synod/app}/hub\" codex-start'"
+const CODEX_NOTE: str = "at the next start of codex approve the synod hook once; a session is in the mail from its first message on"
+
+priv fn codex_group_json() -> str {
+    "{\"hooks\":[{\"type\":\"command\",\"command\":${std.json.encode(CODEX_COMMAND.clone())},\"timeout\":10}]}"
+}
+
+// The group as config.toml takes it. A JSON string is a valid TOML basic string.
+priv fn codex_block() -> str {
+    "\n[[hooks.SessionStart]]\n\n[[hooks.SessionStart.hooks]]\ntype = \"command\"\ncommand = ${std.json.encode(CODEX_COMMAND.clone())}\ntimeout = 10\n"
+}
+
+priv fn toml_has_ours(text: str) -> bool {
+    for line in text.lines() {
+        let trimmed: str = line.trim().clone()
+        if !trimmed.starts_with("#") && trimmed.contains("codex-start") { return true }
+    }
+    false
+}
+
+// A `hooks` or `SessionStart` given as a value cannot take another table: appending would break
+// the file for Codex.
+priv fn toml_takes_tables(text: str) -> bool {
+    for line in text.lines() {
+        let compact = std.text.replace(std.text.replace(line.trim().clone(), " ", ""), "\t", "")
+        if compact.starts_with("hooks=") || compact.starts_with("hooks.SessionStart=") || compact.starts_with("SessionStart=") { return false }
+    }
+    true
+}
+
+priv fn json_has_ours(path: str) -> bool needs { std.sys.Fs } {
+    let .Some(text) = file_text(path) else { return false }
+    let .Some(root) = parse_document(text.clone(), false) else { return false }
+    !our_hooks(text, root).is_empty()
+}
+
+priv fn hooks_json_step(folder: str, path: str) -> Step needs { std.sys.Fs, std.os.Libc } {
+    let name = "Codex"
+    let .Some(before) = settings_text(path.clone()) else { return step(name, StepState.Failed, "cannot read ${path}; left as it was") }
+    let shipped: str = codex_group_json()
+    let .Some(group) = parse_document(shipped.clone(), false) else { return step(name, StepState.Failed, "internal: the shipped hook does not parse") }
+    let current: str = before.clone()
+    let .Some(root) = parse_document(current.clone(), false) else { return step(name, StepState.Failed, "${path} does not parse as JSON; left as it was") }
+    if !is_object(root.clone()) { return step(name, StepState.Failed, "${path} does not hold a JSON object; left as it was") }
+    if member(root.clone(), "hooks") is .None { current = add_member(current.clone(), root, "hooks", "{}") }
+    let shape = "`hooks` of ${path} has another shape than Codex's; left as it was"
+    let .Some(outer) = parse_document(current.clone(), false) else { return step(name, StepState.Failed, shape) }
+    let .Some(hooks) = member(outer, "hooks") else { return step(name, StepState.Failed, shape) }
+    if !is_object(hooks.clone()) { return step(name, StepState.Failed, shape) }
+    if member(hooks.clone(), "SessionStart") is .None { current = add_member(current.clone(), hooks, "SessionStart", "[]") }
+    // CDX-11: last in the list: a group before another one would make Codex ask about that one again.
+    let .Some(next) = add_group(current, "SessionStart", shipped, group) else { return step(name, StepState.Failed, shape) }
+    if !make_folder(folder) || !replace_text(path.clone(), next, mode_of(path.clone(), 384u32)) { return step(name, StepState.Failed, "cannot write ${path}") }
+    step(name, StepState.Done, "hook added to ${path}; ${CODEX_NOTE}")
+}
+
+priv fn config_toml_step(folder: str, path: str) -> Step needs { std.sys.Fs, std.os.Libc } {
+    let name = "Codex"
+    if is_link(path.clone()) {
+        return Step { name, state: StepState.Failed, detail: "hooks.json and ${path} are both symbolic links and are not written through; add this to the file config.toml leads to, then ${CODEX_NOTE}:", extra: codex_block() }
+    }
+    let before: str = if present(path.clone()) {
+        let .Some(raw) = file_text(path.clone()) else { return step(name, StepState.Failed, "cannot read ${path}; left as it was") }
+        raw
+    } else { "" }
+    if !toml_takes_tables(before.clone()) {
+        return Step { name, state: StepState.Failed, detail: "${path} gives `hooks` as a value, which takes no other table; left as it was, add this hook to it:", extra: codex_block() }
+    }
+    let after: str = ""
+    after.push(before.clone())
+    if !before.is_empty() && !before.ends_with("\n") { after.push("\n") }
+    after.push(codex_block())
+    if !make_folder(folder) || !replace_text(path.clone(), after, mode_of(path.clone(), 384u32)) { return step(name, StepState.Failed, "cannot write ${path}") }
+    step(name, StepState.Done, "hook added to ${path} (hooks.json is a symbolic link); ${CODEX_NOTE}")
+}
+
+// CDX-11: hooks.json unless it is a symbolic link, which belongs to another place; then config.toml.
+priv fn codex_install(s: Settings) -> Step needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let name = "Codex"
+    if !present(s.codex_home.clone()) && !on_path(s.codex_bin.clone()) {
+        return step(name, StepState.Skipped, "not found: no ${s.codex_home} and no ${s.codex_bin} on PATH")
+    }
+    let hooks = path_join(s.codex_home.clone(), "hooks.json")
+    let config = path_join(s.codex_home.clone(), "config.toml")
+    if json_has_ours(hooks.clone()) { return step(name, StepState.Present, "hook in ${hooks}; ${CODEX_NOTE}") }
+    if file_text(config.clone()) is .Some(text) && toml_has_ours(text) { return step(name, StepState.Present, "hook in ${config}; ${CODEX_NOTE}") }
+    if is_link(hooks.clone()) { return config_toml_step(s.codex_home.clone(), config) }
+    hooks_json_step(s.codex_home.clone(), hooks)
+}
+
+priv fn codex_uninstall(s: Settings) -> Step needs { std.sys.Fs, std.os.Libc } {
+    let name = "Codex"
+    let hooks = path_join(s.codex_home.clone(), "hooks.json")
+    let config = path_join(s.codex_home.clone(), "config.toml")
+    let changed: Vec<str> = []
+    let by_hand: Vec<str> = []
+    if json_has_ours(hooks.clone()) {
+        if is_link(hooks.clone()) {
+            by_hand.push(hooks.clone())
+        } else {
+            let .Some(before) = file_text(hooks.clone()) else { return step(name, StepState.Failed, "cannot read ${hooks}; left as it was") }
+            let after = without_our_hooks(before, Vec<str>.new())
+            // What is left of a file this install made goes with it.
+            if after == "{}\n" {
+                try { std.sys.Fs.remove(hooks.clone())? } catch { _ => return step(name, StepState.Failed, "cannot remove ${hooks}") }
+            } else if !replace_text(hooks.clone(), after, mode_of(hooks.clone(), 384u32)) {
+                return step(name, StepState.Failed, "cannot write ${hooks}")
+            }
+            changed.push(hooks)
+        }
+    }
+    if file_text(config.clone()) is .Some(text) && toml_has_ours(text.clone()) {
+        let block: str = codex_block()
+        let after = std.text.replace(text.clone(), block, "")
+        if is_link(config.clone()) || after == text {
+            by_hand.push(config.clone())
+        } else {
+            if !replace_text(config.clone(), after, mode_of(config.clone(), 384u32)) { return step(name, StepState.Failed, "cannot write ${config}") }
+            changed.push(config)
+        }
+    }
+    if !by_hand.is_empty() { return step(name, StepState.Skipped, "remove the hook that runs `hub codex-start` by hand from ${std.text.join(by_hand, ", ")}") }
+    if changed.is_empty() { return step(name, StepState.Skipped, "no synod hook in its config") }
+    step(name, StepState.Done, "hook removed from ${std.text.join(changed, ", ")}")
+}
+
+// ---- opencode ----
+
+priv fn opencode_folder() -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.FsSys } fails { std.sys.IoError } {
+    path_join(absolute_setting(nonempty("XDG_CONFIG_HOME") ?? path_join(home(), ".config"))?, "opencode")
+}
+
+// A file URL: everything but the unreserved characters and `/` is percent-encoded.
+priv fn file_url(path: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out: str = "file://"
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '/' || c == '.' || c == '_' || c == '-' || c == '~' {
+            out.push_byte(c)
+        } else {
+            out.push("%")
+            out.push_byte(hex.byte((c / 16u8).to_u64()))
+            out.push_byte(hex.byte((c % 16u8).to_u64()))
+        }
+    }
+    out
+}
+
+// A `plugin` entry is a specifier or [specifier, options].
+priv fn specifier(entry: Node) -> str {
+    if is_array(entry.clone()) && entry.items.len() > 0u64 { return entry.items[0u64].text.clone() }
+    entry.text.clone()
+}
+
+// OPC-11: this client's plugin, and the plugin or adapter of an earlier install.
+priv fn our_plugin(spec: str, url: str) -> bool {
+    spec == url || spec.ends_with("/opencode.js") && (spec.contains("/.synod/") || spec.contains("synod/plugin/")) || spec.contains("synod") && spec.ends_with("/adapters/opencode.ts")
+}
+
+priv fn our_plugins(root: Node, url: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(list) = member(root, "plugin") else { return out }
+    for entry in list.items {
+        let spec = specifier(entry.clone())
+        if our_plugin(spec.clone(), url.clone()) { out.push(spec) }
+    }
+    out
+}
+
+// Removes our entries; with `drop_empty` also a `plugin` list they leave empty.
+priv fn without_our_plugins(src: str, url: str, drop_empty: bool) -> str {
+    let current: str = src.clone()
+    while true {
+        let .Some(root) = parse_document(current.clone(), true) else { break }
+        let .Some(at) = member_index(root.clone(), "plugin") else { break }
+        let list = root.members[at].value.clone()
+        let found: Option<u64> = .None
+        for i in 0..list.items.len() {
+            if our_plugin(specifier(list.items[i].clone()), url.clone()) { found = .Some(i); break }
+        }
+        let .Some(index) = found else { break }
+        current = if drop_empty && list.items.len() == 1u64 {
+            remove_element(current.clone(), root, at, true)
+        } else {
+            remove_element(current.clone(), list, index, true)
+        }
+    }
+    current.clone()
+}
+
+priv fn with_our_plugin(src: str, url: str) -> Option<str> {
+    let .Some(root) = parse_document(src.clone(), true) else { return .None }
+    if !is_object(root.clone()) { return .None }
+    let value = std.json.encode(url)
+    let .Some(list) = member(root.clone(), "plugin") else { return .Some(add_member(src, root, "plugin", "[${value}]")) }
+    if !is_array(list.clone()) { return .None }
+    .Some(append_element(src, list, value))
+}
+
+// opencode merges these in turn and a later list replaces an earlier one, so the highest comes first.
+priv fn opencode_files(folder: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in ["opencode.jsonc", "opencode.json", "config.json"] { out.push(path_join(folder.clone(), name.clone())) }
+    out
+}
+
+priv struct Config { path: str, text: str }
+
+priv fn read_configs(folder: str) -> Result<Vec<Config>, str> needs { std.sys.Fs } {
+    let out: Vec<Config> = []
+    for path in opencode_files(folder) {
+        if !present(path.clone()) { continue }
+        let .Some(text) = settings_text(path.clone()) else { return .Err("cannot read ${path}; left as it was") }
+        let .Some(root) = parse_document(text.clone(), true) else { return .Err("${path} does not parse as JSON or JSONC; left as it was") }
+        if !is_object(root) { return .Err("${path} does not hold a JSON object; left as it was") }
+        out.push(Config { path: path.clone(), text })
+    }
+    .Ok(out)
+}
+
+priv fn write_config(path: str, text: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    replace_text(path.clone(), text, mode_of(path, 384u32))
+}
+
+priv fn opencode_entry(s: Settings, folder: str) -> Step needs { std.sys.Fs, std.os.Libc } {
+    let name = "opencode"
+    let url = file_url(path_join(s.root.clone(), "opencode.js"))
+    let configs = match read_configs(folder.clone()) { .Ok(value) => value, .Err(message) => return step(name, StepState.Failed, message) }
+    // The entry goes where the list that counts is, else into the highest file there is.
+    let target: str = if configs.len() > 0u64 { configs[0u64].path.clone() } else { path_join(folder.clone(), "opencode.json") }
+    for config in configs {
+        let .Some(root) = parse_document(config.text.clone(), true) else { continue }
+        if member(root, "plugin") is .Some(_) { target = config.path.clone(); break }
+    }
+    let changed: Vec<str> = []
+    let by_hand: Vec<str> = []
+    let found_target = false
+    for config in configs {
+        let .Some(root) = parse_document(config.text.clone(), true) else { continue }
+        let found = our_plugins(root, url.clone())
+        let is_target = config.path == target
+        if is_target { found_target = true }
+        let right = if is_target { found.len() == 1u64 && found[0u64] == url } else { found.is_empty() }
+        if right { continue }
+        if is_link(config.path.clone()) {
+            by_hand.push(config.path.clone())
+            continue
+        }
+        let stripped = without_our_plugins(config.text.clone(), url.clone(), !is_target)
+        let after = if is_target { with_our_plugin(stripped, url.clone()) } else { Option<str>.Some(stripped) }
+        let .Some(next) = after else { return step(name, StepState.Failed, "`plugin` of ${config.path} is not a list; left as it was") }
+        if !write_config(config.path.clone(), next) { return step(name, StepState.Failed, "cannot write ${config.path}") }
+        changed.push(config.path.clone())
+    }
+    if !found_target {
+        if is_link(target.clone()) {
+            by_hand.push(target.clone())
+        } else {
+            let fresh = "{\n  \"$$schema\": \"https://opencode.ai/config.json\",\n  \"plugin\": [${std.json.encode(url)}]\n}\n"
+            if !make_folder(folder) || !write_config(target.clone(), fresh) { return step(name, StepState.Failed, "cannot write ${target}") }
+            changed.push(target.clone())
+        }
+    }
+    if !by_hand.is_empty() {
+        return Step { name, state: StepState.Skipped, detail: "${std.text.join(by_hand, ", ")} is a symbolic link and is not written through; make this the synod entry of its `plugin` list:", extra: std.json.encode(url) }
+    }
+    if changed.is_empty() { return step(name, StepState.Present, "plugin in ${target}") }
+    step(name, StepState.Done, "plugin entry in ${std.text.join(changed, ", ")}; restart opencode")
+}
+
+priv fn opencode_install(s: Settings) -> Step needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.FsSys, std.os.Libc } {
+    let name = "opencode"
+    let folder = try { opencode_folder()? } catch { _ => return step(name, StepState.Failed, "cannot resolve its config folder") }
+    if !present(folder.clone()) && !on_path("opencode") {
+        return step(name, StepState.Skipped, "not found: no ${folder} and no opencode on PATH")
+    }
+    let plugin = path_join(s.root.clone(), "opencode.js")
+    let current = file_text(plugin.clone())
+    let same = current is .Some(text) && text == OPENCODE_PLUGIN
+    if !same && (!make_folder(s.root.clone()) || !replace_text(plugin.clone(), OPENCODE_PLUGIN.clone(), 420u32)) {
+        return step(name, StepState.Failed, "cannot write ${plugin}")
+    }
+    let entry = opencode_entry(s, folder)
+    if !same && entry.state is StepState.Present { return step(name, StepState.Done, "plugin file updated: ${plugin}; restart opencode") }
+    entry
+}
+
+priv fn opencode_uninstall(s: Settings) -> Step needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.FsSys, std.os.Libc } {
+    let name = "opencode"
+    let folder = try { opencode_folder()? } catch { _ => return step(name, StepState.Failed, "cannot resolve its config folder") }
+    let url = file_url(path_join(s.root.clone(), "opencode.js"))
+    let configs = match read_configs(folder) { .Ok(value) => value, .Err(message) => return step(name, StepState.Failed, message) }
+    let changed: Vec<str> = []
+    let by_hand: Vec<str> = []
+    for config in configs {
+        let .Some(root) = parse_document(config.text.clone(), true) else { continue }
+        if our_plugins(root, url.clone()).is_empty() { continue }
+        if is_link(config.path.clone()) {
+            by_hand.push(config.path.clone())
+            continue
+        }
+        if !write_config(config.path.clone(), without_our_plugins(config.text.clone(), url.clone(), true)) { return step(name, StepState.Failed, "cannot write ${config.path}") }
+        changed.push(config.path.clone())
+    }
+    if !by_hand.is_empty() { return step(name, StepState.Skipped, "${std.text.join(by_hand, ", ")} is a symbolic link; remove the synod entry of its `plugin` list") }
+    if changed.is_empty() { return step(name, StepState.Skipped, "no synod plugin in its config") }
+    step(name, StepState.Done, "plugin entry removed from ${std.text.join(changed, ", ")}")
+}
+
+// ---- the two commands ----
+
+// CLI-29: a new harness is one more line here (and one in harness_uninstall).
+priv fn harness_install(s: Settings) -> Vec<Step> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.FsSys, std.os.Libc } {
+    let steps: Vec<Step> = []
+    steps.push(claude_install(s.clone()))
+    steps.push(codex_install(s.clone()))
+    steps.push(opencode_install(s))
+    steps
+}
+
+priv fn harness_uninstall(s: Settings) -> Vec<Step> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.FsSys, std.os.Libc } {
+    let steps: Vec<Step> = []
+    steps.push(claude_uninstall(s.clone()))
+    steps.push(codex_uninstall(s.clone()))
+    steps.push(opencode_uninstall(s))
+    steps
+}
+
+// Whether standard input has data or its end before `deadline` (std.sys.Clock).
+priv fn stdin_ready_by(deadline: u64) -> bool needs { std.sys.Clock, std.os.Libc } {
+    while true {
+        let now = std.sys.Clock.now()
+        let left: u64 = if deadline > now { (deadline - now) / 1_000_000u64 } else { 0u64 }
+        let fds = std.os.poll_batch(0i32, std.os.POLLIN)
+        let found: i32 = try { std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1u64), left.to_i32())? } catch { _ => -1i32 }
+        if found > 0i32 { return true }
+        if left == 0u64 { break }
+    }
+    false
+}
+
+// What standard input gave: the token or nothing, and whether it stayed open without a byte.
+priv struct Piped { value: str, silent: bool }
+
+// CLI-34: an agent's command often has an open, silent standard input, so waiting for it has bounds.
+priv fn piped_token() -> Result<Piped, str> needs { std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+    if std.sys.Stdio.is_tty(0i32) { return .Ok(Piped { value: "", silent: false }) }
+    if !stdin_ready_by(std.sys.Clock.now() + 3_000_000_000u64) { return .Ok(Piped { value: "", silent: true }) }
+    let deadline = std.sys.Clock.now() + 30_000_000_000u64
+    let bytes = std.bytes.Bytes.new()
+    while true {
+        let count: u64 = try { std.sys.Stdio.read_in_max(mut bytes, 4096u64)? } catch { _ => return .Err("hub install: could not read the token from standard input") }
+        if count == 0u64 { break }
+        if bytes.len() > 65536u64 { return .Err("hub install: standard input holds more than a token") }
+        if std.sys.Clock.now() >= deadline || !stdin_ready_by(deadline) {
+            return .Err("hub install: standard input did not end within 30 s, so no token was taken; write it to a file and give that as standard input")
+        }
+    }
+    let text = try { bytes.to_str()? } catch { std.Malformed { .. } => return .Err("hub install: the token on standard input is not UTF-8") }
+    let value: str = text.trim().clone()
+    if value.contains(" ") || value.contains("\n") || value.contains("\t") { return .Err("hub install: standard input holds more than a token") }
+    .Ok(Piped { value, silent: false })
+}
+
+priv fn http_url(value: str) -> bool {
+    (value.starts_with("http://") && value.len() > 7u64 || value.starts_with("https://") && value.len() > 8u64) && !value.contains(" ") && !value.contains("\n")
+}
+
+priv fn gate_step(s: Settings) -> Step needs { http.Client, std.sys.Fs } {
+    let base = s.url.clone()
+    let reply = call(s, .None, .Get, "/v1/roles", .None, 10_000u64)
+    if reply.status == 200u16 { return step("gate", StepState.Done, "${base} answered") }
+    step("gate", StepState.Failed, gate_error(reply))
+}
+
+priv fn install(s: Settings, url: Option<str>) -> Result<SetupReport, str>
+    needs { http.Client, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc }
+    fails { std.sys.IoError } {
+    let piped = match piped_token() { .Ok(value) => value, .Err(message) => return .Err(message) }
+    let kept: str = (file_text(s.token_file.clone()) ?? "").trim().clone()
+    let token: str = if piped.value.is_empty() { kept } else { piped.value.clone() }
+    if token.is_empty() {
+        let why = if piped.silent { ": nothing came on standard input within 3 s and none is saved" } else { "" }
+        return .Err("hub install: no token${why}. Put it on standard input:\n  hub install --url <gate url> < <file with the token>")
+    }
+    let base = path_join(home(), ".synod")
+    let url_file = path_join(base.clone(), "url")
+    let saved: str = (file_text(url_file.clone()) ?? "").trim().clone()
+    // What sessions will use: the address given now, else the saved one, else this shell's.
+    let chosen: str = match url.clone() {
+        .Some(value) => value,
+        .None => if saved.is_empty() { nonempty("HUB_URL") ?? "" } else { saved },
+    }
+    let steps: Vec<Step> = []
+    steps.push(program_step(s.clone()))
+    if chosen.is_empty() {
+        steps.push(step("url", StepState.Skipped, "no --url given, so the default ${s.url} is used"))
+    } else {
+        steps.push(private_line("url", url_file, chosen.clone(), chosen.clone()))
+    }
+    let shown: str = if piped.silent { "${s.token_file} (nothing came on standard input within 3 s, so the saved one is used)" } else { s.token_file.clone() }
+    steps.push(private_line("token", s.token_file.clone(), token, shown))
+    for entry in harness_install(s.clone()) { steps.push(entry.clone()) }
+    let asked = Settings { url: if chosen.is_empty() { s.url.clone() } else { chosen }, ..s.clone() }
+    steps.push(gate_step(asked))
+    .Ok(report(steps))
+}
+
+priv fn removed(name: str, path: str) -> Step needs { std.sys.Fs } {
+    if !present(path.clone()) { return step(name, StepState.Skipped, "no ${path}") }
+    try { std.sys.Fs.remove(path.clone())? } catch { _ => return step(name, StepState.Failed, "cannot remove ${path}") }
+    step(name, StepState.Done, "removed ${path}")
+}
+
+priv fn uninstall(s: Settings) -> SetupReport needs { std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Process, std.os.Libc } {
+    let steps = harness_uninstall(s.clone())
+    steps.push(removed("plugin", path_join(s.root.clone(), "opencode.js")))
+    steps.push(removed("program", path_join(s.root.clone(), "hub")))
+    steps.push(step("kept", StepState.Present, "the token (${s.token_file}), the address (${path_join(path_join(home(), ".synod"), "url")}) and the session records (${s.state_dir})"))
+    report(steps)
+}
+
+// CLI-29: `args` starts with the command. An unknown argument is never repeated back: it may be a token.
+pub fn setup_command(s: Settings, args: Vec<str>) -> Result<SetupReport, str>
+    needs { http.Client, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc }
+    fails { std.sys.IoError } {
+    let count = args.len()
+    if args.get_cloned(0) == .Some("uninstall") {
+        return if count == 1u64 { .Ok(uninstall(s)) } else { .Err(INSTALL_USAGE.clone()) }
+    }
+    if count == 1u64 { return install(s, Option<str>.None)? }
+    if count == 3u64 && args.get_cloned(1) == .Some("--url") {
+        let value = args.get_cloned(2) ?? ""
+        if !http_url(value.clone()) { return .Err("hub install: --url takes an http:// or https:// address") }
+        return install(s, Option<str>.Some(value))?
+    }
+    .Err(INSTALL_USAGE.clone())
+}
+
+test "OPC-11 a plugin path becomes a file URL" {
+    assert file_url("/home/a b/.synod/app/opencode.js") == "file:///home/a%20b/.synod/app/opencode.js"
+}
+
+test "CLD-22 the shipped hooks are ours and are added once" {
+    assert shipped_hooks().len() == 4u64
+    let .Some(text) = with_our_hooks("{}\n") else { return }
+    let .Some(root) = parse_document(text.clone(), false) else { return }
+    assert our_hooks(text.clone(), root) == shipped_hooks()
+    assert without_our_hooks(text, Vec<str>.new()) == "{}\n"
+}

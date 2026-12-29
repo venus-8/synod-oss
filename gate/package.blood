@@ -1,0 +1,20 @@
+Package {
+    name: "synod_gate"
+    version: "0.1.0"
+    entry: "synod_gate.main"
+    ffi: Ffi {
+        symbols: ["shim_*", "nats_*", "natsMsg_*", "js_*", "kv*"]
+        common: Link {
+            c_sources: ["shim.c"],
+            include_dirs: ["vendor/include"],
+            lib_dirs: ["vendor/lib"],
+            libs: ["nats_static", "pthread"]
+        }
+    }
+    deps: [Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] },
+        Grant { via: ["http", "tls"], caps: [.Fs] },
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] },
+    ]
+}

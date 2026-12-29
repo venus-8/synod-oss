@@ -1,0 +1,56 @@
+namespace hub
+
+// CLI-28: the HTTP library dials every IPv4 address before any IPv6 one, whatever order the
+// resolver gives, so the only way to prefer IPv6 is to hand it one family.
+const PROBE_SECONDS: i64 = 2i64
+
+// The port the gate's URL names, with the scheme's default. A URL that does not parse fails later
+// in the request itself.
+pub fn gate_port(url: str) -> u16 {
+    match try http.parse_url(url.trim()) { .Ok(parsed) => parsed.port, .Err(_) => 0u16 }
+}
+
+priv fn ipv6_address(address: str) -> Option<std.sys.Ipv6Addr> {
+    match http.parse_ip(address) {
+        .Some(http.Ip.V6 { hi, lo }) => Option<std.sys.Ipv6Addr>.Some(std.sys.Ipv6Addr { hi, lo }),
+        _ => .None,
+    }
+}
+
+// A bare TCP connect: nothing is sent, so trying IPv4 afterwards cannot repeat a request.
+priv fn connects(ip: std.sys.Ipv6Addr, port: u16) -> bool needs { std.sys.Net } {
+    let target = std.sys.SocketAddr.from_ip(std.sys.IpAddr.V6(ip), port)
+    let limit = std.os.Timespec { sec: PROBE_SECONDS, nsec: 0i64 }
+    try {
+        let fd = std.sys.Net.connect(target, Option<std.os.Timespec>.Some(limit))?
+        std.sys.Net.close_quiet(move fd)
+        true
+    } catch { _ => false }
+}
+
+// Both families: the IPv6 addresses when one of them accepts a connection, else the IPv4 ones.
+// One family, or an IP literal, passes through untried.
+pub layer PreferIpv6(port: u16): http.HostLookup needs { http.HostLookup, std.sys.Net } {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        let addresses: Vec<str> = http.HostLookup.resolve(host)?
+        let six: Vec<str> = []
+        let four: Vec<str> = []
+        for i in 0u64..addresses.len() {
+            let address = addresses.get_cloned(i) ?? ""
+            if ipv6_address(address) is .Some(_) { six.push(address) } else { four.push(address) }
+        }
+        if six.is_empty() || four.is_empty() { return addresses }
+        for i in 0u64..six.len() {
+            if ipv6_address(six.get_cloned(i) ?? "") is .Some(ip) {
+                if connects(ip, port) { return six }
+            }
+        }
+        four
+    }
+}
+
+test "CLI-28 takes the probe port from the gate URL" {
+    assert gate_port("http://localhost:8790/root/") == 8790u16
+    assert gate_port(" https://example.invalid ") == 443u16
+    assert gate_port("http://[::1]") == 80u16
+}

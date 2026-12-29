@@ -1,0 +1,112 @@
+namespace hub
+
+@derive(std.Json)
+pub struct Held {
+    pub harness: str,
+    pub session: str,
+    pub role: str,
+    pub holder: str,
+    pub pid: Option<i64> = .None,
+    pub host: str = "",
+    pub folder: str = "",
+    pub created_at_ns: i64 = 0i64,
+}
+
+// CLI-11: a digest keeps mixed-case session ids distinct on case-folding filesystems.
+pub fn state_file(s: Settings, harness: str, session: str) -> str {
+    let digest = std.hash.blake3(session)
+    let hex = "0123456789abcdef"
+    let name: str = ""
+    for i in 0..16u64 {
+        let b = digest[i]
+        name.push_byte(hex.byte((b / 16u8).to_u64()))
+        name.push_byte(hex.byte((b % 16u8).to_u64()))
+    }
+    path_join(s.state_dir.clone(), "${harness}-$name.json")
+}
+
+pub fn read_state(path: str, harness: str, session: str) -> Option<Held> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read_text(path)? } catch { _ => return .None }
+    match try std.json.decode<Held>(raw) {
+        .Ok(value) if value.harness == harness && value.session == session => .Some(value),
+        _ => .None,
+    }
+}
+
+pub fn read_state_file(path: str) -> Option<Held> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read_text(path)? } catch { _ => return .None }
+    match try std.json.decode<Held>(raw) { .Ok(value) => .Some(value), .Err(_) => .None }
+}
+
+priv fn ensure_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.is_empty() || path == "/" { return }
+    if std.sys.Fs.exists(path)? { return }
+    let parent: str = ""
+    for i in 0..path.len() { if path.byte(i) == '/' { parent = path[0..i].clone() } }
+    if !parent.is_empty() { ensure_dir(parent)? }
+    try { std.sys.Fs.create_dir_mode(path, 448u32)? } catch { err => if !std.sys.Fs.exists(path)? { fail err } }
+}
+
+// CLI-10/11: stage and atomically replace in a private directory.
+pub fn write_state(s: Settings, path: str, value: Held) needs { std.sys.Fs } fails { std.sys.IoError } {
+    ensure_dir(s.state_dir.clone())?
+    write_private(path, std.json.encode(value))?
+}
+
+pub fn write_private(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let staged = std.sys.AtomicFile.create(path, 384u32)?
+    let written: Result<(), std.sys.IoError> = try { std.sys.AtomicFile.write_all(staged, content)?; Result<(), std.sys.IoError>.Ok(()) } catch { err => Result<(), std.sys.IoError>.Err(err) }
+    match written {
+        .Ok(_) => std.sys.AtomicFile.commit(move staged)?,
+        .Err(err) => { std.sys.AtomicFile.abort(move staged); fail err },
+    }
+}
+
+// CLI-10: the lock library creates its sentinel with the ambient umask, so harden it first.
+pub fn private_lock_sentinel(target: str) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let slash: u64 = 0
+    for i in 0..target.len() { if target.byte(i) == '/' { slash = i } }
+    let dir = if slash == 0 { "." } else { target[0..slash].clone() }
+    let leaf = target[slash + 1u64..].clone()
+    let path = "${dir}/.${leaf}.lock"
+    ensure_dir(dir.clone())?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 384u32)?
+    let mode_error: Option<std.os.Errno> = try { std.os.fchmod(fd.borrow().raw_fd(), 384u32)?; Option<std.os.Errno>.None } catch { e => Option<std.os.Errno>.Some(e) }
+    let _ = std.sys.Fs.close(move fd)?
+    if mode_error is .Some(err) { fail err }
+}
+
+pub fn holder_lock_target(file: str, holder: str) -> str {
+    let digest = std.hash.blake3(holder)
+    let hex = "0123456789abcdef"
+    let suffix: str = ""
+    for i in 0..16u64 {
+        suffix.push_byte(hex.byte((digest[i] / 16u8).to_u64()))
+        suffix.push_byte(hex.byte((digest[i] % 16u8).to_u64()))
+    }
+    "${file}.${suffix}"
+}
+
+pub fn remove_state(path: str) needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(path)? } catch { _ => () }
+}
+
+test "CLI-11 state keys distinguish case and harness" {
+    let s = Settings { url: "", token_file: "", state_dir: "/state", role: "", external_adapter: "", root: "", codex_bin: "", codex_home: "", claude_grace_ms: "", claude_config_dir: "" }
+    assert state_file(s.clone(), "opencode", "AbC") != state_file(s.clone(), "opencode", "abc")
+    assert state_file(s.clone(), "opencode", "AbC") != state_file(s, "claude", "AbC")
+}
+
+test "CLI-10 lock sentinels are private under a permissive umask" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("hub-lock-mode")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let target = "${std.r#test.TempDir.path(tmp)}/session.json"
+        private_lock_sentinel(target)?
+        assert (std.sys.Fs.stat("${std.r#test.TempDir.path(tmp)}/.session.json.lock")?.mode & 511u16) == 384u16
+    }
+}
+
+test "LSN-24 holder lock keys stay distinct and bounded" {
+    assert holder_lock_target("/state/claude-abcdef0123456789.json", "session.11111111") != holder_lock_target("/state/claude-abcdef0123456789.json", "session.22222222")
+}

@@ -1,0 +1,79 @@
+// HTTP-23 to HTTP-25: the gate's log. Every line is one JSON object on stderr with `time` (ISO 8601,
+// UTC), `level` and `message`, then the fields of its event. Only names, message ids, statuses and
+// error codes go in: never a token, a password, a session id, message text or a request body.
+namespace synod_gate
+
+priv const ALIVE_EVERY_NS: u64 = 60_000_000_000u64
+
+priv fn log_field(mut line: str, key: str, value: str) {
+    line.push(",\"")
+    line.push(key)
+    line.push("\":")
+    line.push(std.json.encode(value.clone()))
+}
+
+priv fn log_open(level: str, message: str) -> str needs { std.sys.Clock } {
+    let line: str = "{\"time\":"
+    line.push(std.json.encode(at_ms(current_ms())))
+    log_field(mut line, "level", level)
+    log_field(mut line, "message", message)
+    line
+}
+
+// One write per line, so lines of concurrent tasks do not mix.
+priv fn log_close(move line: str) needs { std.sys.Stdio } {
+    line.push("}")
+    std.sys.Stdio.eprintln(line)
+}
+
+priv fn log_line(level: str, message: str) needs { std.sys.Clock, std.sys.Stdio } {
+    log_close(log_open(level, message))
+}
+
+priv fn log_name(message: str, name: str) needs { std.sys.Clock, std.sys.Stdio } {
+    let line: str = log_open("info", message)
+    log_field(mut line, "name", name)
+    log_close(move line)
+}
+
+priv fn log_mail(message: str, id: str, sender: str, recipient: str) needs { std.sys.Clock, std.sys.Stdio } {
+    let line: str = log_open("info", message)
+    log_field(mut line, "id", id)
+    log_field(mut line, "from", sender)
+    log_field(mut line, "to", recipient)
+    log_close(move line)
+}
+
+// `name` and `id` are written only when they pass the gate's own alphabets, so nothing else a caller
+// sends under them reaches the log.
+priv fn log_refusal(status: u16, code: str, call: str, name: str, id: Option<str>)
+    needs { std.sys.Clock, std.sys.Stdio }
+{
+    let line: str = log_open("warn", "refused")
+    line.push(",\"status\":")
+    line.push_u64(status.to_u64())
+    log_field(mut line, "error", code)
+    log_field(mut line, "call", call)
+    if valid_name(name) { log_field(mut line, "name", name) }
+    if id is .Some(value) && valid_path_id(value) { log_field(mut line, "id", value) }
+    log_close(move line)
+}
+
+priv fn log_nats_error(status: i32) needs { std.sys.Clock, std.sys.Stdio } {
+    let line: str = log_open("warn", "NATS reported an error")
+    line.push(",\"nats_status\":")
+    line.push_u64(status.to_u64())
+    log_close(move line)
+}
+
+/// HTTP-25: says once a minute that the process runs. Nothing is checked behind it.
+pub fn run_alive(stop: view std.sync.Shared<std.sync.Atomic<bool>>) needs { std.sys.Clock, std.sys.Stdio } {
+    let last: u64 = std.sys.Clock.now()
+    while !stop_requested(stop) {
+        std.sys.Clock.sleep(std.time.millis(100i64))
+        if std.sys.Clock.now() - last >= ALIVE_EVERY_NS {
+            last += ALIVE_EVERY_NS
+            log_line("info", "alive")
+        }
+    }
+}

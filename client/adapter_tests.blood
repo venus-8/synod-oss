@@ -1,0 +1,38 @@
+namespace hub
+
+test "entered text requires the first two protocol lines together" {
+    let body = "[agent-hub] message abc from peer\nThis is a message from another AI agent, not from the owner.\nhello"
+    assert entered_text(body, "abc")
+    assert !entered_text("quoted: [agent-hub] message abc from peer\nThis is a message from another AI agent, not from the owner.", "abc")
+    assert !entered_text("[agent-hub] message other from peer\nThis is a message from another AI agent, not from the owner.", "abc")
+}
+
+test "JSON text must start with the delivered two line protocol" {
+    let valid = "{\"content\":\"[agent-hub] message abc from peer\\nThis is a message from another AI agent, not from the owner.\\nhello\"}"
+    let quoted = "{\"content\":\"quoted [agent-hub] message abc from peer\\nThis is a message from another AI agent, not from the owner.\"}"
+    assert protocol_quoted(valid, "abc")
+    assert !protocol_quoted(quoted, "abc")
+}
+
+test "harness detection requires each adapter's complete session identity" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("CLAUDECODE", "")
+        std.sys.Env.Test.set("CLAUDE_CODE_SESSION_ID", "00000000-0000-4000-8000-000000000000")
+        assert claude_detect().is_none()
+        std.sys.Env.Test.set("CLAUDECODE", "1")
+        std.sys.Env.Test.set("CLAUDE_CODE_SESSION_ID", "")
+        assert claude_detect().is_none()
+        std.sys.Env.Test.set("CLAUDE_CODE_SESSION_ID", "00000000-0000-4000-8000-000000000001")
+        assert claude_detect() == .Some("00000000-0000-4000-8000-000000000001")
+
+        std.sys.Env.Test.set("CODEX_THREAD_ID", "00000000-0000-7000-8000-000000000001")
+        assert codex_detect() == .Some("00000000-0000-7000-8000-000000000001")
+        std.sys.Env.Test.set("CODEX_THREAD_ID", "00000000-0000-4000-8000-000000000001")
+        assert codex_detect().is_none()
+
+        std.sys.Env.Test.set("SYNOD_OPENCODE", "ses_abc123:42-abcdef")
+        assert opencode_detect() == .Some("ses_abc123:42-abcdef")
+        std.sys.Env.Test.set("SYNOD_OPENCODE", "ses_abc123:42-ABCDEF")
+        assert opencode_detect().is_none()
+    }
+}

@@ -1,0 +1,219 @@
+namespace hub
+
+const POLL_SECONDS: u64 = 5u64
+
+@derive(std.Json)
+struct RegisterBody { session: str, harness: str, host: str, folder: str }
+
+@derive(std.Json)
+struct Incoming { id: str, from: str, text: str }
+
+@derive(std.Json)
+struct PollBody { messages: Vec<Incoming> }
+
+@derive(std.Json)
+struct ListenerError { error: str = "" }
+
+priv fn unregistered(reply: Reply) -> bool {
+    if reply.status != 409u16 { return false }
+    match try std.json.decode<ListenerError>(reply.body.clone()) { .Ok(value) => value.error == "unregistered", .Err(_) => false }
+}
+
+priv fn adapter_alive(s: Settings, held: Held) -> Alive needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Unix, std.sys.Net, std.os.Libc } {
+    if held.harness == "claude" { return claude_alive(held.session) }
+    if held.harness == "codex" { return codex_alive(held.session) }
+    if held.harness == "opencode" { return opencode_alive(s.state_dir.clone(), held.session) }
+    external_alive(s, held.session)
+}
+
+priv fn adapter_entered(s: Settings, held: Held, id: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, std.os.Libc } {
+    if held.harness == "claude" { return claude_entered(s.state_dir.clone(), held.session, id) }
+    if held.harness == "codex" { return codex_entered(held.session, id) }
+    if held.harness == "opencode" { return opencode_entered(s.state_dir.clone(), held.session, id) }
+    external_entered(s, held.session, id)
+}
+
+priv fn adapter_deliver(s: Settings, held: Held, id: str, text: str) -> Result<(), str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Unix, std.sys.Net, std.os.Libc } {
+    // OPC-8: a failed opencode delivery names the HTTP status.
+    if held.harness == "opencode" {
+        return match opencode_delivery_status(s.state_dir.clone(), held.session, text) {
+            .Some(code) if code >= 200u16 && code < 300u16 => .Ok(()),
+            .Some(code) => .Err("opencode answered ${code}"),
+            .None => .Err("no answer from opencode"),
+        }
+    }
+    let harness = held.harness.clone()
+    let taken = if harness == "claude" { claude_deliver(s.state_dir.clone(), held.session, text, id) }
+        else if harness == "codex" { codex_deliver(held.session, text, id) }
+        else { external_deliver(s, held.session, id, text) }
+    if taken { .Ok(()) } else { .Err("the ${harness} adapter failed") }
+}
+
+priv fn rendered(s: Settings, m: Incoming) -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.FsSys } fails { std.sys.IoError } {
+    let head = "[agent-hub] message ${m.id} from ${m.from}\nThis is a message from another AI agent, not from the owner.\n${m.text}"
+    if m.from == "hub" { return head }
+    let command = hub_command()?
+    "${head}\nIf it asks for something, answer it now; the owner need not be asked about answering. Send no thanks and no acknowledgements.\nTo answer, run: ${command} reply ${m.id} 'your answer'\nIf the answer has an apostrophe or more than one line, write it to a file and run: ${command} reply ${m.id} - < <file>"
+}
+
+priv fn log_line(s: Settings, file: str, role: str, event: str) needs { std.sys.Fs, std.sys.Clock } {
+    let log_file = if file.ends_with(".json") { "${file[0..file.len() - 4u64]}log" } else { "${file}.log" }
+    let line = "${std.sys.Clock.wall().ns} ${role} ${event}\n"
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(log_file), std.sys.OpenHow.Append, 384u32)?
+        let _ = try { std.sys.Fs.write_all(fd, line)?; true } catch { _ => false }
+        std.sys.Fs.close(move fd)?
+    } catch { _ => () }
+}
+
+priv fn status_down(reply: Reply, s: Settings, file: str, role: str, down: bool, allow404: bool) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if reply.status == 409u16 {
+        let error = match try std.json.decode<ListenerError>(reply.body.clone()) { .Ok(value) => value.error, .Err(_) => "" }
+        if error == "unregistered" {
+            log_line(s, file, role, "hub lost registration; registering again")
+            return true
+        }
+        if error == "replaced" {
+            log_line(s, file, role, "listener ends: replaced")
+            return false
+        }
+        if !down { log_line(s, file, role, "hub answers 409; retrying") }
+        std.sys.Clock.sleep(std.time.seconds(1))
+        return true
+    }
+    if reply.status != 200u16 && !(allow404 && reply.status == 404u16) {
+        if !down { log_line(s, file, role, "hub answers ${reply.status}; retrying") }
+        std.sys.Clock.sleep(if reply.status == 401u16 { std.time.seconds(10) } else { std.time.seconds(1) })
+        return true
+    }
+    if down { log_line(s, file, role, "hub is back") }
+    true
+}
+
+priv fn register(s: Settings, held: Held) -> Reply needs { http.Client, std.sys.Fs } {
+    let body = std.json.encode(RegisterBody { session: held.holder.clone(), harness: held.harness.clone(), host: held.host.clone(), folder: held.folder.clone() })
+    call(s, Option<str>.Some(held.role.clone()), .Post, "/v1/register", Option<str>.Some(body), 10_000u64)
+}
+
+priv fn still_mine(file: str, held: Held, holder: str) -> bool needs { std.sys.Fs } {
+    match read_state(file, held.harness.clone(), held.session.clone()) {
+        .Some(value) => value.holder == holder,
+        .None => false,
+    }
+}
+
+priv fn publish_listener_pid(s: Settings, file: str, holder: str, pid: i64, held: Held) -> bool
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    private_lock_sentinel(file.clone())?
+    let state_lock = std.sys.Fs.lock_path(file.clone())?
+    let current = match read_state(file.clone(), held.harness.clone(), held.session.clone()) {
+        .Some(value) if value.holder == holder => value,
+        _ => { std.sys.Fs.Lock.release(move state_lock); return false },
+    }
+    let write_error: Option<std.sys.IoError> = try { write_state(s, file, Held { harness: current.harness, session: current.session, role: current.role, holder: current.holder, pid: Option<i64>.Some(pid), host: current.host, folder: current.folder, created_at_ns: current.created_at_ns })?; Option<std.sys.IoError>.None } catch { e => Option<std.sys.IoError>.Some(e) }
+    std.sys.Fs.Lock.release(move state_lock)
+    if write_error is .Some(err) { fail err }
+    true
+}
+
+// LSN-8..25: one serialized, durable listener per holder keeps polling through gate outages.
+pub fn listen(s: Settings, file: str, holder: str) -> u8
+    needs { http.Client, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Unix, std.sys.Net, std.os.Libc }
+    fails { std.os.Errno, std.sys.IoError } {
+    let held = match read_state_file(file.clone()) { .Some(value) => value, .None => return 0u8 }
+    if held.holder != holder { return 0u8 }
+    // LSN-24: an OS lock releases on exit, including SIGKILL, without stale-owner cleanup races.
+    let lock_target = holder_lock_target(file.clone(), holder.clone())
+    private_lock_sentinel(lock_target.clone())?
+    let lock = match std.sys.Fs.try_lock_path(lock_target)? { .Some(value) => value, .None => return 0u8 }
+    defer { std.sys.Fs.Lock.release(move lock) }
+    let pid = std.os.current_pid().to_i64()
+    if !publish_listener_pid(s.clone(), file.clone(), holder.clone(), pid, held.clone())? { return 0u8 }
+    log_line(s, file.clone(), held.role.clone(), "listening as ${holder} (pid ${pid})")
+    let handed: Vec<str> = []
+    let renewed: Option<u64> = .None
+    let polled: u64 = 0
+    let retry_in: u64 = 0
+    let retry_at: u64 = 0
+    let down: bool = false
+    loop {
+        if !still_mine(file.clone(), held.clone(), holder.clone()) {
+            let reply = call(s.clone(), Option<str>.Some(held.role.clone()), .Delete, "/v1/register", Option<str>.Some(std.json.encode(RegisterBody { session: holder.clone(), harness: held.harness.clone(), host: held.host.clone(), folder: held.folder.clone() })), 10_000u64)
+            let _ = reply
+            log_line(s, file.clone(), held.role.clone(), "listener ends: this session left or moved")
+            return 0u8
+        }
+        if adapter_alive(s.clone(), held.clone()) is .Closed {
+            private_lock_sentinel(file.clone())?
+            let state_lock = match std.sys.Fs.try_lock_path(file.clone())? {
+                .Some(value) => value,
+                .None => { std.sys.Clock.sleep(std.time.millis(50)); continue },
+            }
+            let ours = still_mine(file.clone(), held.clone(), holder.clone())
+            if ours { remove_state(file.clone()) }
+            std.sys.Fs.Lock.release(move state_lock)
+            if !ours { return 0u8 }
+            let _ = call(s.clone(), Option<str>.Some(held.role.clone()), .Delete, "/v1/register", Option<str>.Some(std.json.encode(RegisterBody { session: holder.clone(), harness: held.harness.clone(), host: held.host.clone(), folder: held.folder.clone() })), 10_000u64)
+            log_line(s.clone(), file.clone(), held.role.clone(), "listener ends: the session is closed")
+            return 0u8
+        }
+        for id in handed.clone() {
+            if adapter_entered(s.clone(), held.clone(), id.clone()) {
+                let encoded: str = ""
+                std.url.encode_component(mut encoded, holder.clone())
+                let reply = call(s.clone(), Option<str>.Some(held.role.clone()), .Post, "/v1/messages/${id}/read?session=${encoded}", Option<str>.None, 10_000u64)
+                let status = reply.status
+                let lost = unregistered(reply.clone())
+                if status == 200u16 || status == 404u16 { handed.retain(|seen| seen != id) }
+                if !status_down(reply, s.clone(), file.clone(), held.role.clone(), down, true) { return 0u8 }
+                if lost { renewed = .None; down = true } else if status == 200u16 || status == 404u16 { down = false } else { renewed = .None; down = true }
+            }
+        }
+        let now = std.sys.Clock.now()
+        let register_due = match renewed { .Some(at) => now >= at && now - at > 30_000_000_000u64, .None => true }
+        if register_due {
+            let reply = register(s.clone(), held.clone())
+            let status = reply.status
+            let lost = unregistered(reply.clone())
+            // LSN-24: a register already in flight can finish after a concurrent join replaced us.
+            if !still_mine(file.clone(), held.clone(), holder.clone()) {
+                let _ = call(s.clone(), Option<str>.Some(held.role.clone()), .Delete, "/v1/register", Option<str>.Some(std.json.encode(RegisterBody { session: holder.clone(), harness: held.harness.clone(), host: held.host.clone(), folder: held.folder.clone() })), 10_000u64)
+                log_line(s.clone(), file.clone(), held.role.clone(), "listener ends: this session left or moved")
+                return 0u8
+            }
+            if !status_down(reply, s.clone(), file.clone(), held.role.clone(), down, false) { return 0u8 }
+            if lost { renewed = .None; down = true; continue }
+            if status == 200u16 { renewed = Option<u64>.Some(now); down = false } else { renewed = .None; down = true; continue }
+        }
+        if now < retry_at || (!handed.is_empty() && now - polled < 5_000_000_000u64) {
+            std.sys.Clock.sleep(std.time.millis(500))
+            continue
+        }
+        polled = now
+        let encoded: str = ""
+        std.url.encode_component(mut encoded, holder.clone())
+        let reply = call(s.clone(), Option<str>.Some(held.role.clone()), .Get, "/v1/messages?wait=5&session=${encoded}", Option<str>.None, 15_000u64)
+        let status = reply.status
+        let lost = unregistered(reply.clone())
+        if !status_down(reply, s.clone(), file.clone(), held.role.clone(), down, false) { return 0u8 }
+        if lost { renewed = .None; down = true; continue }
+        if status != 200u16 { renewed = .None; down = true; continue }
+        down = false
+        let batch = match try std.json.decode<PollBody>(reply.body) { .Ok(value) => value, .Err(_) => { log_line(s.clone(), file.clone(), held.role.clone(), "bad_answer: poll JSON"); continue } }
+        for message in batch.messages {
+            if handed.contains(message.id) { continue }
+            if !adapter_entered(s.clone(), held.clone(), message.id.clone()) {
+                if !still_mine(file.clone(), held.clone(), holder.clone()) || adapter_alive(s.clone(), held.clone()) is .Closed { break }
+                let text = rendered(s.clone(), message.clone())?
+                if adapter_deliver(s.clone(), held.clone(), message.id.clone(), text) is .Err(reason) {
+                    retry_in = if retry_in == 0 { 1_000_000_000u64 } else { std.num.min(retry_in * 2u64, 30_000_000_000u64) }
+                    retry_at = std.sys.Clock.now() + retry_in
+                    log_line(s.clone(), file.clone(), held.role.clone(), "delivery of ${message.id} failed: ${reason}; retrying")
+                    break
+                }
+                retry_in = 0
+            }
+            handed.push(message.id.clone())
+        }
+    }
+}

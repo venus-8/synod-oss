@@ -1,0 +1,51 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/bin/sh",
+            "args": ["-c", "exec \"${HUB_ROOT:-$HOME/.synod/app}/hub\" claude-start \"$PPID\""],
+            "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "/bin/sh",
+            "args": ["-c", "exec \"${HUB_ROOT:-$HOME/.synod/app}/hub\" claude-wait \"$PPID\""],
+            "asyncRewake": true,
+            "timeout": 86400,
+            "rewakeMessage": "synod inbox of this session: ",
+            "rewakeSummary": "synod message"
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [{
+          "type": "command",
+          "command": "/bin/sh",
+          "args": ["-c", "exec \"${HUB_ROOT:-$HOME/.synod/app}/hub\" claude-wait \"$PPID\""],
+          "asyncRewake": true,
+          "timeout": 86400,
+          "rewakeMessage": "synod inbox of this session: ",
+          "rewakeSummary": "synod message"
+        }]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [{
+          "type": "command",
+          "command": "/bin/sh",
+          "args": ["-c", "exec \"${HUB_ROOT:-$HOME/.synod/app}/hub\" claude-wait \"$PPID\""],
+          "asyncRewake": true,
+          "timeout": 86400,
+          "rewakeMessage": "synod inbox of this session: ",
+          "rewakeSummary": "synod message"
+        }]
+      }
+    ]
+  }
+}

@@ -1,0 +1,327 @@
+// A span-preserving view of one JSON or JSONC document. `hub install` edits a person's settings by
+// splicing their text, so every byte that is not ours stays as it was, comments included.
+namespace hub
+
+pub enum NodeKind { Obj, Arr, Text, Scalar }
+
+pub struct Node {
+    pub kind: NodeKind,
+    pub start: u64,
+    pub end: u64,
+    pub text: str,
+    pub members: Vec<Member>,
+    pub items: Vec<Node>,
+}
+
+pub struct Member { pub key: str, pub start: u64, pub value: Node }
+
+priv struct Span { from: u64, to: u64 }
+
+priv fn skip_space(src: str, mut at: u64, jsonc: bool) {
+    while at < src.len() {
+        let c = src.byte(at)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            at += 1u64
+        } else if jsonc && c == '/' && at + 1u64 < src.len() && src.byte(at + 1u64) == '/' {
+            while at < src.len() && src.byte(at) != '\n' { at += 1u64 }
+        } else if jsonc && c == '/' && at + 1u64 < src.len() && src.byte(at + 1u64) == '*' {
+            let end = at + 2u64
+            while end + 1u64 < src.len() && !(src.byte(end) == '*' && src.byte(end + 1u64) == '/') { end += 1u64 }
+            // An unclosed comment stays where it is and fails the parse.
+            if end + 1u64 >= src.len() { break }
+            at = end + 2u64
+        } else {
+            break
+        }
+    }
+}
+
+priv fn parse_text(src: str, mut at: u64) -> Option<str> {
+    let start = at
+    if at >= src.len() || src.byte(at) != '"' { return .None }
+    at += 1u64
+    while at < src.len() {
+        let c = src.byte(at)
+        if c == '\\' {
+            at += 2u64
+        } else if c == '"' {
+            at += 1u64
+            let token = src[start..at].clone()
+            return match try std.json.decode<str>(token) { .Ok(value) => .Some(value), .Err(_) => .None }
+        } else {
+            at += 1u64
+        }
+    }
+    .None
+}
+
+priv fn scalar(token: str) -> bool {
+    if token == "true" || token == "false" || token == "null" { return true }
+    if token.is_empty() { return false }
+    let first = token.byte(0u64)
+    if !(first == '-' || first >= '0' && first <= '9') { return false }
+    match try std.num.parse_f64(token.clone()) { .Ok(_) => true, .Err(_) => false }
+}
+
+priv fn parse_value(src: str, mut at: u64, jsonc: bool, depth: u64) -> Option<Node> {
+    if depth > 100u64 || at >= src.len() { return .None }
+    let start = at
+    let c = src.byte(at)
+    if c == '"' {
+        let .Some(value) = parse_text(src, mut at) else { return .None }
+        return .Some(Node { kind: NodeKind.Text, start, end: at, text: value, members: Vec<Member>.new(), items: Vec<Node>.new() })
+    }
+    if c == '{' || c == '[' {
+        let object = c == '{'
+        let close: u8 = if object { '}' } else { ']' }
+        let members: Vec<Member> = []
+        let items: Vec<Node> = []
+        at += 1u64
+        skip_space(src, mut at, jsonc)
+        while true {
+            if at >= src.len() { return .None }
+            if src.byte(at) == close { break }
+            if object {
+                let key_start = at
+                let .Some(key) = parse_text(src, mut at) else { return .None }
+                skip_space(src, mut at, jsonc)
+                if at >= src.len() || src.byte(at) != ':' { return .None }
+                at += 1u64
+                skip_space(src, mut at, jsonc)
+                let .Some(value) = parse_value(src, mut at, jsonc, depth + 1u64) else { return .None }
+                members.push(Member { key, start: key_start, value })
+            } else {
+                let .Some(value) = parse_value(src, mut at, jsonc, depth + 1u64) else { return .None }
+                items.push(value)
+            }
+            skip_space(src, mut at, jsonc)
+            if at >= src.len() { return .None }
+            if src.byte(at) == ',' {
+                at += 1u64
+                skip_space(src, mut at, jsonc)
+                if !jsonc && at < src.len() && src.byte(at) == close { return .None }
+            } else if src.byte(at) != close {
+                return .None
+            }
+        }
+        at += 1u64
+        let kind = if object { NodeKind.Obj } else { NodeKind.Arr }
+        return .Some(Node { kind, start, end: at, text: "", members, items })
+    }
+    while at < src.len() {
+        let next = src.byte(at)
+        if next == ',' || next == '}' || next == ']' || next == ' ' || next == '\t' || next == '\n' || next == '\r' || next == '/' { break }
+        at += 1u64
+    }
+    if !scalar(src[start..at].clone()) { return .None }
+    .Some(Node { kind: NodeKind.Scalar, start, end: at, text: "", members: Vec<Member>.new(), items: Vec<Node>.new() })
+}
+
+pub fn parse_document(src: str, jsonc: bool) -> Option<Node> {
+    let at: u64 = 0u64
+    if src.starts_with("\u{feff}") { at = 3u64 }
+    skip_space(src, mut at, jsonc)
+    let .Some(root) = parse_value(src, mut at, jsonc, 0u64) else { return .None }
+    skip_space(src, mut at, jsonc)
+    if at != src.len() { return .None }
+    .Some(root)
+}
+
+pub fn is_object(node: Node) -> bool { match node.kind { NodeKind.Obj => true, _ => false } }
+
+pub fn is_array(node: Node) -> bool { match node.kind { NodeKind.Arr => true, _ => false } }
+
+pub fn is_text(node: Node) -> bool { match node.kind { NodeKind.Text => true, _ => false } }
+
+// The last member wins, as it does for the programs that read these files.
+pub fn member_index(node: Node, key: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..node.members.len() {
+        if node.members[i].key == key { found = .Some(i) }
+    }
+    found
+}
+
+pub fn member(node: Node, key: str) -> Option<Node> {
+    match member_index(node, key) {
+        .Some(i) => .Some(node.members[i].value.clone()),
+        .None => .None,
+    }
+}
+
+priv fn line_indent(src: str, at: u64) -> str {
+    let begin = at
+    while begin > 0u64 && src.byte(begin - 1u64) != '\n' { begin -= 1u64 }
+    let end = begin
+    while end < src.len() && (src.byte(end) == ' ' || src.byte(end) == '\t') { end += 1u64 }
+    src[begin..end].clone()
+}
+
+pub fn indent_unit(src: str) -> str {
+    for i in 0..src.len() {
+        if src.byte(i) == '\n' && i + 1u64 < src.len() {
+            let end = i + 1u64
+            while end < src.len() && (src.byte(end) == ' ' || src.byte(end) == '\t') { end += 1u64 }
+            if end > i + 1u64 { return src[i + 1u64..end].clone() }
+        }
+    }
+    "  "
+}
+
+priv fn element_spans(node: Node) -> Vec<Span> {
+    let out: Vec<Span> = []
+    for entry in node.members { out.push(Span { from: entry.start, to: entry.value.end }) }
+    for item in node.items { out.push(Span { from: item.start, to: item.end }) }
+    out
+}
+
+// The indent a new element of this container starts at.
+pub fn child_indent(src: str, container: Node) -> str {
+    let spans = element_spans(container)
+    if spans.len() > 0u64 {
+        let last = spans[spans.len() - 1u64].from
+        let open = container.start
+        if src[open..last].contains("\n") { return line_indent(src, last) }
+    }
+    "${line_indent(src, container.start)}${indent_unit(src)}"
+}
+
+priv fn joined(left: str, middle: str, right: str) -> str {
+    let out: str = ""
+    out.push(left)
+    out.push(middle)
+    out.push(right)
+    out
+}
+
+// Adds `element` (a value, or `"key": value`, already laid out at child_indent) as the last one.
+pub fn append_element(src: str, container: Node, element: str) -> str {
+    let spans = element_spans(container)
+    let child = child_indent(src, container)
+    let closing = line_indent(src, container.start)
+    let close = container.end - 1u64
+    if spans.len() == 0u64 {
+        let inner = src[container.start + 1u64..close].clone()
+        if inner.trim().is_empty() {
+            return joined(src[0u64..container.start + 1u64].clone(), "\n${child}${element}\n${closing}", src[close..src.len()].clone())
+        }
+        return joined(src[0u64..close].clone(), "${child}${element}\n${closing}", src[close..src.len()].clone())
+    }
+    let last = spans[spans.len() - 1u64].to
+    let multiline = src[container.start..container.end].contains("\n") || element.contains("\n")
+    // A line comment after the last element stays on that element's line.
+    let comma = comma_at(src.clone(), last, true)
+    let after: u64 = match comma { .Some(found) => found + 1u64, .None => last }
+    let line_end = after
+    while line_end < src.len() && src.byte(line_end) != '\n' { line_end += 1u64 }
+    if multiline && src[after..line_end].clone().trim().starts_with("//") {
+        if comma is .Some(_) { return joined(src[0u64..line_end].clone(), "\n${child}${element},", src[line_end..src.len()].clone()) }
+        let head = joined(src[0u64..last].clone(), ",", src[last..line_end].clone())
+        return joined(head, "\n${child}${element}", src[line_end..src.len()].clone())
+    }
+    let separator = if multiline { ",\n${child}" } else { ", " }
+    joined(src[0u64..last].clone(), "${separator}${element}", src[last..src.len()].clone())
+}
+
+// The comma after `from`, past space and comments.
+priv fn comma_at(src: str, from: u64, jsonc: bool) -> Option<u64> {
+    let at = from
+    skip_space(src, mut at, jsonc)
+    if at < src.len() && src.byte(at) == ',' { .Some(at) } else { .None }
+}
+
+priv fn without(src: str, from: u64, to: u64) -> str {
+    joined(src[0u64..from].clone(), "", src[to..src.len()].clone())
+}
+
+// Cuts one element with its comma; comments around it stay.
+pub fn remove_element(src: str, container: Node, index: u64, jsonc: bool) -> str {
+    let spans = element_spans(container)
+    let from = spans[index].from
+    let to = spans[index].to
+    let count = spans.len()
+    if count == 1u64 {
+        let before = src[container.start + 1u64..from].clone()
+        let after = src[to..container.end - 1u64].clone()
+        if before.trim().is_empty() && (after.trim().is_empty() || after.trim() == ",") {
+            return without(src, container.start + 1u64, container.end - 1u64)
+        }
+        return match comma_at(src, to, jsonc) {
+            .Some(comma) => without(without(src, comma, comma + 1u64), from, to),
+            .None => without(src, from, to),
+        }
+    }
+    if index + 1u64 < count {
+        let next = spans[index + 1u64].from
+        let gap = src[to..next].clone()
+        if gap.trim() == "," { return without(src, from, next) }
+        return match comma_at(src, to, jsonc) {
+            .Some(comma) => without(without(src, comma, comma + 1u64), from, to),
+            .None => without(src, from, to),
+        }
+    }
+    let previous = spans[index - 1u64].to
+    let gap = src[previous..from].clone()
+    if gap.trim() == "," { return without(src, previous, to) }
+    // With a comma of its own the element goes with it, and the whole line when it had one.
+    if comma_at(src.clone(), to, jsonc) is .Some(comma) {
+        let begin = from
+        while begin > 0u64 && (src.byte(begin - 1u64) == ' ' || src.byte(begin - 1u64) == '\t') { begin -= 1u64 }
+        if begin > 0u64 && src.byte(begin - 1u64) == '\n' && comma + 1u64 < src.len() && src.byte(comma + 1u64) == '\n' {
+            return without(src, begin, comma + 2u64)
+        }
+        return without(src, from, comma + 1u64)
+    }
+    let cut = without(src, from, to)
+    match comma_at(cut, previous, jsonc) {
+        .Some(comma) => without(cut, comma, comma + 1u64),
+        .None => cut,
+    }
+}
+
+// Lays a value of another document out at `indent`; strings and scalars keep their own bytes.
+pub fn render(src: str, node: Node, indent: str, unit: str) -> str {
+    match node.kind {
+        NodeKind.Text | NodeKind.Scalar => src[node.start..node.end].clone(),
+        NodeKind.Obj => {
+            if node.members.len() == 0u64 { return "{}" }
+            let deeper = "${indent}${unit}"
+            let lines: Vec<str> = []
+            for entry in node.members {
+                lines.push("${deeper}${std.json.encode(entry.key)}: ${render(src, entry.value, deeper.clone(), unit.clone())}")
+            }
+            "{\n${std.text.join(lines, ",\n")}\n${indent}}"
+        },
+        NodeKind.Arr => {
+            if node.items.len() == 0u64 { return "[]" }
+            let deeper = "${indent}${unit}"
+            let flat = true
+            let parts: Vec<str> = []
+            for item in node.items {
+                if is_object(item) || is_array(item) { flat = false }
+                parts.push(render(src, item, deeper.clone(), unit.clone()))
+            }
+            if flat { return "[${std.text.join(parts, ", ")}]" }
+            let lines: Vec<str> = []
+            for part in parts { lines.push("${deeper}${part}") }
+            "[\n${std.text.join(lines, ",\n")}\n${indent}]"
+        },
+    }
+}
+
+test "CLI-31 removing an element keeps the rest and its comments" {
+    let src = "{\"a\": [1, // one\n  2, 3]}"
+    let .Some(root) = parse_document(src.clone(), true) else { return }
+    let .Some(list) = member(root, "a") else { return }
+    assert remove_element(src.clone(), list.clone(), 0u64, true) == "{\"a\": [ // one\n  2, 3]}"
+    assert remove_element(src.clone(), list.clone(), 1u64, true) == "{\"a\": [1, // one\n  3]}"
+    assert remove_element(src, list, 2u64, true) == "{\"a\": [1, // one\n  2]}"
+}
+
+test "CLI-31 a document that does not parse is refused" {
+    assert parse_document("{\"a\": 1,}", false) is .None
+    assert parse_document("{\"a\": 1,}", true) is .Some(_)
+    assert parse_document("{\"a\": 1} x", true) is .None
+    assert parse_document("{\"a\": nope}", true) is .None
+    assert parse_document("{\"a\": /* open", true) is .None
+}

@@ -1,0 +1,507 @@
+namespace hub
+
+priv const CLAUDE_HEADER: str = "[agent-hub] message "
+priv const OWNER_LINE: str = "This is a message from another AI agent, not from the owner."
+// `rewakeMessage` of claude.settings.json, without its last space
+priv const REWAKE_LINE: str = "synod inbox of this session:"
+priv const TICK_MS: u64 = 250
+
+priv fn uuid(value: str) -> bool {
+    if value.len() != 36 { return false }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if c != 45 { return false }
+        } else if !(c >= 48 && c <= 57 || c >= 97 && c <= 102) { return false }
+    }
+    true
+}
+
+priv fn config_dir() -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty("CLAUDE_CONFIG_DIR") ?? "${std.sys.home_dir() ?? ""}/.claude"
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { e => false }
+}
+
+priv fn hook_file(state_dir: str, session: str) -> str { "${state_dir}/claude/hooked-${session}" }
+priv fn spool_dir(state_dir: str, session: str) -> str { "${state_dir}/claude/${session}" }
+priv fn spool_file(state_dir: str, session: str, id: str, suffix: str) -> str { "${spool_dir(state_dir, session)}/${id}.${suffix}" }
+priv fn transcript_path(session: str, dir: str, state_dir: str) -> str needs { std.sys.Fs } {
+    let projects = "${dir}/projects"
+    let entries = try { std.sys.Fs.list(projects)? } catch { e => return "" }
+    for entry in entries {
+        let path = "${projects}/${entry.name}/${session}.jsonl"
+        if path_exists(path) { return path }
+    }
+    ""
+}
+
+priv fn json_field(raw: str, key: str) -> Option<str> {
+    let bytes = std.bytes.of_str(raw)
+    let cursor = std.json.Cursor.new(bytes.view_of())
+    let field = try { cursor.field(key)? } catch { e => return .None }
+    let value = try { field.as_str()? } catch { e => return .None }
+    .Some(value)
+}
+
+priv fn nested_field(raw: str, first: str, second: str) -> Option<str> {
+    let bytes = std.bytes.of_str(raw)
+    let cursor = std.json.Cursor.new(bytes.view_of())
+    let parent = try { cursor.field(first)? } catch { e => return .None }
+    let field = try { parent.field(second)? } catch { e => return .None }
+    let value = try { field.as_str()? } catch { e => return .None }
+    .Some(value)
+}
+
+priv fn notification_text(raw: str) -> Option<str> {
+    let bytes = std.bytes.of_str(raw)
+    let cursor = std.json.Cursor.new(bytes.view_of())
+    let message = try { cursor.field("message")? } catch { e => return try { .Some(cursor.field("attachment")?.field("prompt")?.as_str()?) } catch { e => .None } }
+    {
+        let content = try { message.field("content")? } catch { e => return .None }
+        let text = try { content.as_str()? } catch { e => return .None }
+        return .Some(text)
+    }
+    let attachment = try { cursor.field("attachment")? } catch { e => return .None }
+    try { .Some(attachment.field("prompt")?.as_str()?) } catch { e => .None }
+}
+
+priv fn notification_has_message(text: str, id: str) -> bool {
+    let header = "${CLAUDE_HEADER}${id} from "
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let line = lines.get_view(i) ?? ""
+        // Claude Code puts a space of its own after `rewakeMessage`, which ends with one
+        let starts = if line.starts_with(REWAKE_LINE) { line[REWAKE_LINE.len()..].trim().starts_with(header) } else { line.starts_with(header) }
+        if starts && (lines.get_view(i + 1) ?? "") == OWNER_LINE { return true }
+    }
+    false
+}
+
+priv fn shown_record(line: str, id: str) -> bool {
+    if !line.contains("${CLAUDE_HEADER}${id} from ") { return false }
+    let kind = json_field(line, "type") ?? ""
+    let text = notification_text(line) ?? ""
+    if !notification_has_message(text, id) { return false }
+    if kind == "user" && (nested_field(line, "origin", "kind") ?? "") == "task-notification" { return true }
+    kind == "attachment" && (nested_field(line, "attachment", "type") ?? "") == "queued_command" && (nested_field(line, "attachment", "commandMode") ?? "") == "task-notification"
+}
+
+@derive(std.Json)
+priv struct ClaudeRegistryEntry { pid: Option<i64>, sessionId: Option<str>, procStart: Option<str> }
+
+priv fn queued_record(line: str, id: str) -> bool {
+    line.contains("${CLAUDE_HEADER}${id} from ") && (json_field(line, "type") ?? "") == "queue-operation" && (json_field(line, "operation") ?? "") == "enqueue"
+}
+
+priv fn record_state_at(state_dir: str, session: str, id: str, config: str) -> u8 needs { std.sys.Fs } {
+    let path = transcript_path(session, config, state_dir)
+    if path.is_empty() { return 0 }
+    let raw = try { std.sys.Fs.read_text(path)? } catch { e => return 0 }
+    let queued = false
+    for line in raw.lines() {
+        if shown_record(line, id) { return 2 }
+        if queued_record(line, id) { queued = true }
+    }
+    if queued { 1 } else { 0 }
+}
+
+priv fn record_state(state_dir: str, session: str, id: str) -> u8 needs { std.sys.Fs, std.sys.Env } {
+    record_state_at(state_dir, session, id, config_dir())
+}
+
+// CLD-15: only the CLI entry's command environment identifies the session.
+pub fn claude_detect() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("CLAUDECODE").is_none() { return .None }
+    let id = std.sys.Env.var_non_empty("CLAUDE_CODE_SESSION_ID") ?? ""
+    if uuid(id) { .Some(id) } else { .None }
+}
+
+// CLD-20: one process-bound sign proves these settings reached the session.
+priv fn claude_ready_at(state_dir: str, session: str, root: str, config: str) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let sign = try { std.sys.Fs.read_text(hook_file(state_dir, session))? } catch { e => "" }
+    let pid = try { std.num.parse_i64(sign.trim())? } catch { e => 0i64 }
+    let registry = "${config}/sessions/${pid}.json"
+    let raw = try { std.sys.Fs.read_text(registry)? } catch { e => "" }
+    let current = json_field(raw, "sessionId") ?? ""
+    if pid > 0 && runs(pid) && (current.is_empty() || current == session) { return .None }
+    .Some("this Claude Code session runs without the synod hook, so no message could reach it; ask the person to restart it with: HUB_ROOT='${root}' claude --resume ${session} --settings '${root}/claude.settings.json'")
+}
+
+pub fn claude_ready(state_dir: str, session: str, root: str) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    claude_ready_at(state_dir, session, root, config_dir())
+}
+
+priv fn write_take(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let staged = try { std.sys.AtomicFile.create(path, 384u32)? } catch { e => return false }
+    let wrote = try { std.sys.AtomicFile.write_all(staged, std.bytes.of_str(text).view_of())?; true } catch { e => false }
+    if !wrote { std.sys.AtomicFile.abort(move staged); return false }
+    try { std.sys.AtomicFile.commit(move staged)?; true } catch { e => false }
+}
+
+// CLD-16: an existing spool file keeps its take marks across listener restarts.
+pub fn claude_deliver(state_dir: str, session: str, text: str, id: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let dir = spool_dir(state_dir, session)
+    let _ = try { ensure_dir(state_dir.clone())? } catch { e => return false }
+    let _ = try { std.sys.Fs.create_dir_mode("${state_dir}/claude", 448u32)? } catch { e => () }
+    let _ = try { std.sys.Fs.create_dir_mode(dir, 448u32)? } catch { e => () }
+    let path = spool_file(state_dir, session, id, "msg")
+    if path_exists(path) { return true }
+    let body = "{\"id\":\"${id}\",\"at\":${std.sys.Clock.now()},\"text\":${std.json.encode(text)}}"
+    try { std.sys.Fs.write_atomic(path, std.bytes.of_str(body).view_of())?; true } catch { e => false }
+}
+
+// CLD-18/19: only structured task notifications count as shown; malformed lines are ignored.
+priv fn claude_entered_at(state_dir: str, session: str, id: str, config: str) -> bool needs { std.sys.Fs } {
+    let shown = record_state_at(state_dir, session, id, config) == 2
+    if shown {
+        let _ = try { std.sys.Fs.remove(spool_file(state_dir, session, id, "msg"))? } catch { e => () }
+        let _ = try { std.sys.Fs.remove(spool_file(state_dir, session, id, "taken"))? } catch { e => () }
+    }
+    shown
+}
+
+pub fn claude_entered(state_dir: str, session: str, id: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    claude_entered_at(state_dir, session, id, config_dir())
+}
+
+// CLD-21: the session registry is authoritative; absent or unreadable files prove nothing.
+priv fn claude_alive_scan(session: str, dir: str) -> Alive needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if !path_exists(dir) { return .Unknown }
+    let entries = try { std.sys.Fs.list(dir)? } catch { e => return .Unknown }
+    let has_session_field = false
+    let unknown = false
+    let found: u64 = 0
+    for entry in entries {
+        if !entry.name.ends_with(".json") { continue }
+        found += 1u64
+        let raw = try { std.sys.Fs.read_text("${dir}/${entry.name}")? } catch { e => { unknown = true; continue } }
+        let decoded = try { std.json.decode<ClaudeRegistryEntry>(raw)? } catch { e => { unknown = true; continue } }
+        let candidate = decoded.sessionId ?? ""
+        if !candidate.is_empty() { has_session_field = true }
+        if candidate == session {
+            let pid = decoded.pid ?? 0i64
+            let start = decoded.procStart ?? ""
+            if pid > 0 && runs(pid) && (start.is_empty() || process_start_matches(pid, start)) { return .Open }
+            if pid <= 0 { unknown = true }
+        }
+    }
+    // entries without a session prove nothing; no entry at all means no session runs
+    if unknown || (found > 0u64 && !has_session_field) { .Unknown } else { .Closed }
+}
+
+priv fn claude_alive_at(session: str, config: str) -> Alive needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let dir = "${config}/sessions"
+    let first = claude_alive_scan(session, dir)
+    if first is .Closed {
+        std.sys.Clock.sleep(std.time.millis(300))
+        return claude_alive_scan(session, dir)
+    }
+    first
+}
+
+pub fn claude_alive(session: str) -> Alive needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    claude_alive_at(session, config_dir())
+}
+
+priv fn has_parent(pid: i64, parent: i64) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if std.os.linux() {
+        let .Some(stat) = process_stat(pid) else { return false }
+        let tail = stat_tail(stat).clone()
+        let fields = tail.split(" ")
+        let got = try { std.num.parse_i64(fields.get_cloned(1) ?? "")? } catch { e => 0i64 }
+        got == parent
+    } else {
+        let full = std.sys.command("/bin/ps")
+        std.sys.arg(mut full, "-o")
+        std.sys.arg(mut full, "ppid=")
+        std.sys.arg(mut full, "-p")
+        std.sys.arg(mut full, std.text.show(pid))
+        let output = try { std.sys.Process.run(full)? } catch { e => return false }
+        let got = try { std.num.parse_i64(output.stdout.trim())? } catch { e => 0i64 }
+        got == parent
+    }
+}
+
+// CLD-5: waiting hooks always sign; start hook callers do so only after checking the token.
+pub fn claude_sign(state_dir: str, session: str, claude_pid: i64) needs { std.sys.Fs } {
+    let _ = try { ensure_dir(state_dir.clone())?; std.sys.Fs.create_dir_mode("${state_dir}/claude", 448u32)? } catch { e => () }
+    let _ = try { std.sys.Fs.write_atomic(hook_file(state_dir, session), std.bytes.of_str(std.text.show(claude_pid)).view_of())? } catch { e => () }
+}
+
+// CLD-13/14/17: one process owns a take, queued records restart its grace interval.
+pub fn claude_wait(state_dir: str, session: str, claude_pid: i64, state_file: str) -> i32 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    claude_sign(state_dir, session, claude_pid)
+    if !path_exists(state_file) { return 0 }
+    let hook_pid = std.sys.Process.pid().to_i64()
+    let waiter = "${state_dir}/claude/waiter-${claude_pid}"
+    let _ = try { std.sys.Fs.write_atomic(waiter, std.bytes.of_str(std.text.show(hook_pid)).view_of())? } catch { e => () }
+    loop {
+        if !runs(claude_pid) || !path_exists(state_file) || !has_parent(hook_pid, claude_pid) { return 0 }
+        let newest = try { std.sys.Fs.read_text(waiter)? } catch { e => "" }
+        if newest.trim() != std.text.show(hook_pid) { return 0 }
+        let registry = "${config_dir()}/sessions/${claude_pid}.json"
+        let current = try { std.sys.Fs.read_text(registry)? } catch { e => "" }
+        let registered = json_field(current, "sessionId") ?? ""
+        if !registered.is_empty() && registered != session { return 0 }
+        let texts = due_texts(state_dir, session, hook_pid, claude_pid)
+        if !texts.is_empty() {
+            let message = std.text.join(texts, "\n\n")
+            std.sys.Stdio.eprintln(message)
+            return 2
+        }
+        let cmd = std.sys.command("/bin/sleep")
+        std.sys.arg(mut cmd, "0.25")
+        let slept = try { let _out = std.sys.Process.run(cmd)?; true } catch { e => false }
+    }
+}
+
+priv struct SpoolItem { id: str, text: str, at: u64 }
+
+priv fn due_texts(state_dir: str, session: str, hook_pid: i64, claude_pid: i64) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let dir = spool_dir(state_dir, session)
+    let entries = try { std.sys.Fs.list(dir)? } catch { e => return [] }
+    let items: Vec<SpoolItem> = []
+    for entry in entries {
+        if !entry.name.ends_with(".msg") { continue }
+        let id = entry.name[0..entry.name.len() - 4].clone()
+        let raw = try { std.sys.Fs.read_text(spool_file(state_dir, session, id, "msg"))? } catch { e => continue }
+        let text = json_field(raw, "text") ?? ""
+        let at = json_number(raw, "at").to_u64()
+        items.push(SpoolItem { id, text, at })
+    }
+    items.sort_by { a, b =>
+        if a.at < b.at { std.Ordering.Less }
+        else if a.at > b.at { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    }
+    let texts: Vec<str> = []
+    for item in items {
+        if record_state(state_dir, session, item.id) == 2 { continue }
+        let path = spool_file(state_dir, session, item.id, "taken")
+        let lock = "${spool_dir(state_dir, session)}/.take.lock"
+        let lock_fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock), std.sys.OpenHow.CreateNew, 384u32)? } catch {
+            std.sys.IoError { kind: std.sys.IoKind.Exists, .. } => try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock), std.sys.OpenHow.ReadWriteCreateNoFollow, 384u32)? } catch { e => continue },
+            e => continue,
+        }
+        let _ = try { std.sys.Fs.close(move lock_fd)?; true } catch { e => false }
+        let claimed = try {
+            std.sys.Fs.with_lock(lock, std.os.FlockMode.Exclusive) { =>
+                let before = try { std.sys.Fs.read_text(path)? } catch { e => "" }
+                if !before.is_empty() {
+                    let old_hook = json_number(before, "hook")
+                    let old_claude = json_number(before, "claude")
+                    let old_at = json_number(before, "at").to_u64()
+                    if runs(old_hook) { false }
+                    else {
+                        let grace = try { std.num.parse_u64(std.sys.Env.var("HUB_CLAUDE_GRACE_MS") ?? "10000")? } catch { e => 10000u64 }
+                        let now = std.sys.Clock.now()
+                        let elapsed = if now >= old_at { (now - old_at) / 1000000u64 } else { 0u64 }
+                        let seen = record_state(state_dir, session, item.id)
+                        if old_claude == claude_pid && seen == 1 {
+                            let refreshed = "{\"hook\":${old_hook},\"claude\":${old_claude},\"at\":${now}}"
+                            let _ = write_take(path, refreshed)
+                            false
+                        } else if old_claude == claude_pid && elapsed < grace { false }
+                        else {
+                            let taken = "{\"hook\":${hook_pid},\"claude\":${claude_pid},\"at\":${now}}"
+                            write_take(path, taken)
+                        }
+                    }
+                } else {
+                    // CLD-17: a text nobody has taken is due even when the transcript already queues it.
+                    let taken = "{\"hook\":${hook_pid},\"claude\":${claude_pid},\"at\":${std.sys.Clock.now()}}"
+                    write_take(path, taken)
+                }
+            }?
+        } catch { e => false }
+        if claimed { texts.push(item.text.clone()) }
+    }
+    texts
+}
+
+priv fn json_number(raw: str, key: str) -> i64 {
+    let bytes = std.bytes.of_str(raw)
+    let cursor = std.json.Cursor.new(bytes.view_of())
+    let field = try { cursor.field(key)? } catch { e => return 0i64 }
+    try { field.as_u64()?.to_i64() } catch { e => 0i64 }
+}
+
+
+test "Claude transcript ignores quotes and distinguishes queued from shown text" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("claude-transcript")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.r#test.TempDir.path(tmp)
+        let state = "${root}/state"
+        let config = "${root}/config"
+        let project = "${config}/projects/project-a"
+        std.sys.Fs.make_dir_all(project)?
+        let path = "${project}/session-a.jsonl"
+        let quote = "{\"type\":\"user\",\"origin\":{\"kind\":\"human\"},\"message\":{\"content\":\"[agent-hub] message msg1 from peer\\nThis is a message from another AI agent, not from the owner.\"}}"
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(quote).view_of())?
+        assert record_state_at(state, "session-a", "msg1", config) == 0
+        let queued = "{\"type\":\"queue-operation\",\"operation\":\"enqueue\",\"prompt\":\"[agent-hub] message msg1 from peer\\nThis is a message from another AI agent, not from the owner.\"}"
+        std.sys.Fs.write_atomic(path, std.bytes.of_str("${queued}\n").view_of())?
+        assert record_state_at(state, "session-a", "msg1", config) == 1
+        let split_fields = "{\"type\":\"user\",\"origin\":{\"kind\":\"task-notification\"},\"message\":{\"content\":\"[agent-hub] message msg1 from peer\"},\"other\":\"This is a message from another AI agent, not from the owner.\"}"
+        std.sys.Fs.write_atomic(path, std.bytes.of_str("${split_fields}\n").view_of())?
+        assert record_state_at(state, "session-a", "msg1", config) == 0
+        let wrapped = "{\"type\":\"user\",\"origin\":{\"kind\":\"task-notification\"},\"message\":{\"content\":\"synod inbox of this session: [agent-hub] message msg1 from peer\\nThis is a message from another AI agent, not from the owner.\"}}"
+        std.sys.Fs.write_atomic(path, std.bytes.of_str("${wrapped}\n").view_of())?
+        assert record_state_at(state, "session-a", "msg1", config) == 2
+        // as Claude Code 2.1.358 writes it: two spaces, inside its own tags
+        let rewoken = "{\"type\":\"user\",\"origin\":{\"kind\":\"task-notification\"},\"message\":{\"content\":\"<task-notification>\\n<summary>synod message</summary>\\n</task-notification>\\n<system-reminder>\\nsynod inbox of this session:  [agent-hub] message msg1 from peer\\nThis is a message from another AI agent, not from the owner.\\n</system-reminder>\"}}"
+        std.sys.Fs.write_atomic(path, std.bytes.of_str("${rewoken}\n").view_of())?
+        assert record_state_at(state, "session-a", "msg1", config) == 2
+        let shown = "{\"type\":\"user\",\"origin\":{\"kind\":\"task-notification\"},\"message\":{\"content\":\"[agent-hub] message msg1 from peer\\nThis is a message from another AI agent, not from the owner.\"} }"
+        std.sys.Fs.write_atomic(path, std.bytes.of_str("${shown}\n").view_of())?
+        assert record_state_at(state, "session-a", "msg1", config) == 2
+    }
+}
+
+
+test "Claude ready and alive use process signs and registry entries" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("claude-state")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.r#test.TempDir.path(tmp)
+        let state = "${root}/state"
+        let config = "${root}/config"
+        std.sys.Fs.make_dir_all(state)?
+        let registry = "${config}/sessions"
+        std.sys.Fs.make_dir_all(registry)?
+        let pid = std.sys.Process.pid().to_i64()
+        claude_sign(state, "session-a", pid)
+        assert runs(pid)
+        assert std.sys.Fs.read_text(hook_file(state, "session-a"))? == std.text.show(pid)
+        let ready_path = "${registry}/${pid}.json"
+        std.sys.Fs.write_atomic(ready_path, std.bytes.of_str("{}" ).view_of())?
+        assert claude_ready_at(state, "session-a", root, config).is_none()
+        let another = "{\"sessionId\":\"session-b\"}"
+        std.sys.Fs.write_atomic(ready_path, std.bytes.of_str(another).view_of())?
+        let why = claude_ready_at(state, "session-a", root, config) ?? ""
+        assert why.contains("claude --resume session-a")
+        assert claude_alive_at("session-a", config) is .Closed
+        std.sys.Fs.write_atomic(ready_path, std.bytes.of_str("{").view_of())?
+        assert claude_alive_at("session-a", config) is .Unknown
+        let proc_start = if std.os.linux() {
+            let .Some(stat) = process_stat(pid) else { assert false; return }
+            stat_tail(stat).clone().split(" ").get_cloned(19) ?? ""
+        } else { "not-a-timestamp" }
+        let matching = "{\"pid\":${pid},\"sessionId\":\"session-a\",\"procStart\":${std.json.encode(proc_start)}}"
+        std.sys.Fs.write_atomic(ready_path, std.bytes.of_str(matching).view_of())?
+        assert claude_alive_at("session-a", config) is .Open
+        let stale = "{\"pid\":${pid},\"sessionId\":\"session-a\",\"procStart\":\"1\"}"
+        std.sys.Fs.write_atomic(ready_path, std.bytes.of_str(stale).view_of())?
+        assert claude_alive_at("session-a", config) is .Closed
+        std.sys.Fs.write_atomic(ready_path, std.bytes.of_str("{\"pid\":${pid},\"sessionId\":\"session-a\",\n").view_of())?
+        let other_path = "${registry}/other.json"
+        std.sys.Fs.write_atomic(other_path, std.bytes.of_str("{\"pid\":${pid},\"sessionId\":\"session-b\"}").view_of())?
+        assert claude_alive_at("session-a", config) is .Unknown
+        // the last session of the machine has left: its folder stays, with no entry in it
+        std.sys.Fs.remove(ready_path)?
+        std.sys.Fs.remove(other_path)?
+        assert claude_alive_at("session-a", config) is .Closed
+    }
+}
+
+test "Claude entered drops its spool only after a shown notification" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("claude-spool")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.r#test.TempDir.path(tmp)
+        let state = "${root}/state"
+        let config = "${root}/config"
+        std.sys.Fs.make_dir_all(state)?
+        let transcript_dir = "${config}/projects/project-a"
+        std.sys.Fs.make_dir_all(transcript_dir)?
+        assert claude_deliver(state, "session-a", "hello", "msg1")
+        let spool = spool_file(state, "session-a", "msg1", "msg")
+        let first = std.sys.Fs.read_text(spool)?
+        assert first.contains("hello")
+        assert claude_deliver(state, "session-a", "replacement", "msg1")
+        assert std.sys.Fs.read_text(spool)? == first
+        let shown = "{\"type\":\"user\",\"origin\":{\"kind\":\"task-notification\"},\"message\":{\"content\":\"[agent-hub] message msg1 from peer\\nThis is a message from another AI agent, not from the owner.\"}}"
+        std.sys.Fs.write_atomic("${transcript_dir}/session-a.jsonl", std.bytes.of_str("${shown}\n").view_of())?
+        assert claude_entered_at(state, "session-a", "msg1", config)
+        assert !path_exists(spool)
+    }
+}
+
+test "Claude spool takes oldest first and does not repeat a live grace claim" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("claude-take")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.r#test.TempDir.path(tmp)
+        let state = "${root}/state"
+        std.sys.Fs.make_dir_all(state)?
+        let session = "session-a"
+        assert claude_deliver(state, session, "first", "m1")
+        assert claude_deliver(state, session, "second", "m2")
+        let hook = std.sys.Process.pid().to_i64()
+        let claude = hook
+        let texts = due_texts(state, session, hook, claude)
+        assert texts.len() == 2
+        assert texts.get_cloned(0) == .Some("first")
+        assert texts.get_cloned(1) == .Some("second")
+        assert due_texts(state, session, hook, claude).is_empty()
+    }
+}
+
+test "Claude take claims recover empty marks and clamp clock rollback" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("claude-take-recovery")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.r#test.TempDir.path(tmp)
+        let state = "${root}/state"
+        let session = "session-a"
+        assert claude_deliver(state, session, "mail", "m1")
+        let path = spool_file(state, session, "m1", "taken")
+        let hook = std.sys.Process.pid().to_i64()
+        let future = "{\"hook\":0,\"claude\":${hook},\"at\":${std.sys.Clock.now() + 1}}"
+        assert write_take(path, future)
+        assert due_texts(state, session, hook, hook).is_empty()
+        let mark_stat = std.sys.Fs.stat(path)?
+        assert mark_stat.mode & 511u16 == 384u16
+        let lock_stat = std.sys.Fs.stat("${spool_dir(state, session)}/.take.lock")?
+        assert lock_stat.mode & 511u16 == 384u16
+    }
+}
+
+test "CLD-17 uses the ten second default and restarts grace while queued" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("claude-grace")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.r#test.TempDir.path(tmp)
+        let state = "${root}/state"
+        let config = "${root}/config"
+        let project = "${config}/projects/project-a"
+        std.sys.Fs.make_dir_all(project)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HUB_CLAUDE_GRACE_MS", "")
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", config)
+            assert claude_deliver(state, "session-a", "mail", "m1")
+            let mark = spool_file(state, "session-a", "m1", "taken")
+            let hook = std.sys.Process.pid().to_i64()
+            let old = "{\"hook\":0,\"claude\":${hook},\"at\":${std.sys.Clock.now() - 2000000000u64}}"
+            std.sys.Fs.write_atomic(mark, std.bytes.of_str(old).view_of())?
+            assert due_texts(state, "session-a", hook, hook).is_empty()
+
+            assert claude_deliver(state, "session-a", "queued", "m2")
+            let queued_mark = spool_file(state, "session-a", "m2", "taken")
+            let expired = "{\"hook\":0,\"claude\":${hook},\"at\":${std.sys.Clock.now() - 20000000000u64}}"
+            std.sys.Fs.write_atomic(queued_mark, std.bytes.of_str(expired).view_of())?
+            let queued = "{\"type\":\"queue-operation\",\"operation\":\"enqueue\",\"prompt\":\"[agent-hub] message m2 from peer\\nThis is a message from another AI agent, not from the owner.\"}"
+            std.sys.Fs.write_atomic("${project}/session-a.jsonl", std.bytes.of_str(queued).view_of())?
+            assert due_texts(state, "session-a", hook, hook).is_empty()
+            let refreshed_at = json_number(std.sys.Fs.read_text(queued_mark)?, "at").to_u64()
+            assert std.sys.Clock.now() >= refreshed_at
+            assert std.sys.Clock.now() - refreshed_at < 1000000000u64
+            std.sys.Fs.write_atomic("${project}/session-a.jsonl", std.bytes.Bytes.new().view_of())?
+            assert due_texts(state, "session-a", hook, hook).is_empty()
+        }
+    }
+}
