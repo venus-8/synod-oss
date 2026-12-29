@@ -1,0 +1,5 @@
+// The release this client was built from (`hub --version`). A release build writes this file again
+// with the release tag; any other build is not a release.
+namespace hub
+
+pub const VERSION: str = "dev"

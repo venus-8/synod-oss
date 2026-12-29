@@ -1,0 +1,369 @@
+// The boxes (MAIL-18 to MAIL-26): the gate takes every message of a box into memory and leaves it
+// unacknowledged in NATS until it is read, so that each poll returns all of them again.
+//
+// Locks, always taken in this order: poll:<request>, send:<id>, names:<name>, box:<name>, state:<id>.
+// Nothing holds two boxes at once.
+namespace synod_gate
+
+/// One unread message in memory; `ack` is the subject that acknowledges its latest delivery.
+priv struct Held { seq: u64, ack: str, message: StreamMessage }
+
+/// A message whose notice is due at `at_ms`.
+priv struct Due { id: str, at_ms: u64 }
+
+/// What the reactor, the poll task and the background task share.
+pub struct GateState {
+    priv locks: std.sync.Shared<std.sync.Mutex<Map<str, bool>>>,
+    priv boxes: std.sync.Shared<std.sync.Mutex<Map<str, Vec<Held>>>>,
+    priv due: std.sync.Shared<std.sync.Mutex<Vec<Due>>>,
+    /// The connection epoch the store was checked at, plus one; 0 while it is not usable.
+    priv ready: std.sync.Shared<std.sync.Mutex<u64>>,
+}
+
+pub fn GateState.new() -> GateState {
+    GateState {
+        locks: std.sync.Shared.new_mutex<Map<str, bool>>(Map.new()),
+        boxes: std.sync.Shared.new_mutex<Map<str, Vec<Held>>>(Map.new()),
+        due: std.sync.Shared.new_mutex<Vec<Due>>(Vec.new<Due>()),
+        ready: std.sync.Shared.new_mutex<u64>(0u64),
+    }
+}
+
+pub fn GateState.share(state: GateState) -> GateState {
+    GateState {
+        locks: std.sync.Shared.share<std.sync.Mutex<Map<str, bool>>>(state.locks),
+        boxes: std.sync.Shared.share<std.sync.Mutex<Map<str, Vec<Held>>>>(state.boxes),
+        due: std.sync.Shared.share<std.sync.Mutex<Vec<Due>>>(state.due),
+        ready: std.sync.Shared.share<std.sync.Mutex<u64>>(state.ready),
+    }
+}
+
+pub fn GateState.release(move state: GateState) {
+    std.sync.Shared.release_mutex<Map<str, bool>>(move state.locks)
+    std.sync.Shared.release_mutex<Map<str, Vec<Held>>>(move state.boxes)
+    std.sync.Shared.release_mutex<Vec<Due>>(move state.due)
+    std.sync.Shared.release_mutex<u64>(move state.ready)
+}
+
+priv fn set_ready(state: GateState, value: u64) {
+    std.sync.Shared.with_mutex<u64, ()>(state.ready, |mut current: u64| { current = value })
+}
+
+// HTTP-10 #3: connected, and the store was checked since the connection last came up.
+priv fn store_usable(raw: u64, state: GateState) -> bool needs { Nats } {
+    if !connection_ready(raw) { return false }
+    let wanted: u64 = Nats.epoch(raw) + 1u64
+    std.sync.Shared.with_mutex<u64, bool>(state.ready, |mut current: u64| -> bool { current == wanted })
+}
+
+priv fn forget_memory(state: GateState) {
+    std.sync.Shared.with_mutex<Map<str, Vec<Held>>, ()>(state.boxes, |mut boxes: Map<str, Vec<Held>>| {
+        let _ = std.mem.replace<Map<str, Vec<Held>>>(mut boxes, Map.new())
+    })
+    std.sync.Shared.with_mutex<Vec<Due>, ()>(state.due, |mut due: Vec<Due>| {
+        let _ = std.mem.replace<Vec<Due>>(mut due, Vec.new<Due>())
+    })
+}
+
+priv fn arm_notice(state: GateState, id: str, at_ms: u64) {
+    disarm_notice(state, id)
+    std.sync.Shared.with_mutex<Vec<Due>, ()>(state.due, |mut due: Vec<Due>| {
+        due.push(Due { id: id.clone(), at_ms })
+    })
+}
+
+priv fn disarm_notice(state: GateState, id: str) {
+    std.sync.Shared.with_mutex<Vec<Due>, ()>(state.due, |mut due: Vec<Due>| {
+        let previous: Vec<Due> = std.mem.replace<Vec<Due>>(mut due, Vec.new<Due>())
+        for item in move previous { if item.id != id { due.push(move item) } }
+    })
+}
+
+priv fn due_notices(state: GateState, now_ms: u64) -> Vec<str> {
+    std.sync.Shared.with_mutex<Vec<Due>, Vec<str>>(state.due, |mut due: Vec<Due>| -> Vec<str> {
+        let ids: Vec<str> = []
+        for item in due.view_of() { if item.at_ms <= now_ms { ids.push(item.id.clone()) } }
+        ids
+    })
+}
+
+// The box lock of `name` is held around the two calls and everything between them.
+priv fn take_box(state: GateState, name: str) -> Vec<Held> {
+    std.sync.Shared.with_mutex<Map<str, Vec<Held>>, Vec<Held>>(state.boxes, |mut boxes: Map<str, Vec<Held>>| -> Vec<Held> {
+        boxes.remove(name) ?? Vec.new<Held>()
+    })
+}
+
+priv fn put_box(state: GateState, name: str, move items: Vec<Held>) {
+    if items.is_empty() { return }
+    std.sync.Shared.with_mutex<Map<str, Vec<Held>>, ()>(state.boxes, |mut boxes: Map<str, Vec<Held>>| {
+        boxes.insert(name.clone(), move items)
+    })
+}
+
+priv fn held_count(state: GateState, name: str) -> u64 {
+    let items: Vec<Held> = take_box(state, name)
+    let count: u64 = items.len()
+    put_box(state, name, move items)
+    count
+}
+
+priv fn box_holds(state: GateState, name: str, id: str) -> bool {
+    let items: Vec<Held> = take_box(state, name)
+    let found: bool = false
+    for item in items.view_of() { if item.message.id == id { found = true } }
+    put_box(state, name, move items)
+    found
+}
+
+// MAIL-25/26: the record already says read; acknowledge the delivery in memory and let go of it.
+// One that is not in memory is acknowledged when NATS delivers it again (MAIL-18).
+priv fn forget_held(raw: u64, state: GateState, name: str, id: str) needs { Nats, std.mem.Arena } {
+    let items: Vec<Held> = take_box(state, name)
+    let kept: Vec<Held> = []
+    for item in move items {
+        if item.message.id == id { confirm_ack(raw, item.ack) }
+        else { kept.push(move item) }
+    }
+    put_box(state, name, move kept)
+}
+
+// MAIL-18/44: one delivery into the box, or acknowledged away. False when the store failed.
+priv fn keep_message(raw: u64, name: str, mut items: Vec<Held>, body: str, ack: str, seq: u64) -> bool
+    needs { Nats, std.mem.Arena, std.sys.Clock, std.sys.Stdio }
+    fails { std.Malformed }
+{
+    let message: StreamMessage = std.json.decode<StreamMessage>(body) catch {
+        std.json.Bad { .. } => {
+            log_line("warn", "dropping malformed inbox message")
+            ack_message(raw, ack)
+            return true
+        }
+    }
+    if !valid_path_id(message.id) {
+        log_line("warn", "dropping inbox message with a malformed id")
+        ack_message(raw, ack)
+        return true
+    }
+    match get_record<MessageRecord>(raw, "state", message.id)? {
+        StoreRead.Found { value, .. } => {
+            if value.times.contains("read") {
+                ack_message(raw, ack)
+                return true
+            }
+            if value.to != name {
+                log_line("warn", "dropping inbox message that belongs to another box")
+                ack_message(raw, ack)
+                return true
+            }
+        }
+        StoreRead.Missing | StoreRead.BadRecord { .. } => {
+            log_line("warn", "dropping inbox message without a valid state record")
+            ack_message(raw, ack)
+            return true
+        }
+        StoreRead.Unavailable => return false,
+    }
+    for i in 0u64..items.len() {
+        if items[i].message.id == message.id {
+            // A redelivery replaces the subject; a second copy of one message is dropped.
+            if items[i].seq == seq { items[i].ack = ack.clone() }
+            else { ack_message(raw, ack) }
+            return true
+        }
+    }
+    items.push(Held { seq, ack: ack.clone(), message })
+    true
+}
+
+// Takes what NATS has to give for the box of `name`. The caller holds its box lock.
+priv fn drain_box(raw: u64, state: GateState, name: str) -> bool
+    needs { Nats, std.mem.Arena, std.sys.Stdio, std.sys.Clock }
+    fails { std.Malformed }
+{
+    let items: Vec<Held> = take_box(state, name)
+    let complete: bool = true
+    let made: bool = false
+    let began: u64 = std.sys.Clock.now()
+    loop (count: u64 = 0u64) {
+        // Stops before the first redelivery of this round could come again.
+        if count >= 20000u64 || std.sys.Clock.now() - began > 4_000_000_000u64 { break }
+        match next_message(raw, name)? {
+            NextMessage.Message { body, ack, seq } => {
+                if !keep_message(raw, name, mut items, body, ack, seq)? {
+                    complete = false
+                    break
+                }
+            }
+            NextMessage.Empty => break,
+            NextMessage.Unusable => log_line("warn", "dropping malformed inbox message"),
+            // MAIL-24/37: the box was never made, or was removed while idle.
+            NextMessage.NoConsumer => {
+                if made || !ensure_box(raw, name)? {
+                    complete = false
+                    break
+                }
+                made = true
+            }
+            NextMessage.Unavailable => {
+                complete = false
+                break
+            }
+        }
+        continue(count + 1u64)
+    }
+    items.sort_by(|a: Held, b: Held| -> std.Ordering { a.seq.cmp(b.seq) })
+    put_box(state, name, move items)
+    complete
+}
+
+@derive(std.Json)
+priv struct PollMessage { id: str, from: str, to: str, text: str, reply_to: Option<str>, depth: u64, sent_at: str, deliveries: u64 }
+
+priv enum Delivered { Unread { deliveries: u64 }, Gone, Failed }
+
+// MAIL-20: reach `delivered` and count the return.
+priv fn mark_delivered_store(raw: u64, state: GateState, id: str, at: str) -> Delivered
+    needs { Nats, std.mem.Arena, std.sys.Stdio, std.sys.Clock }
+    fails { std.Malformed }
+{
+    let key: str = state_key(id)
+    acquire_key(state.locks, key)
+    defer { release_key(state.locks, key) }
+    loop (attempt: u64 = 0u64) {
+        if attempt >= 16u64 { return Delivered.Failed }
+        match get_record<MessageRecord>(raw, "state", id)? {
+            StoreRead.Found { value, revision } => {
+                if value.times.contains("read") { return Delivered.Gone }
+                let next: MessageRecord = mark_delivered(move value, at)
+                let deliveries: u64 = next.deliveries
+                if update_record(raw, "state", id, next, revision)? { return Delivered.Unread { deliveries } }
+            }
+            StoreRead.Missing | StoreRead.BadRecord { .. } => {
+                log_line("warn", "dropping inbox message without a valid state record")
+                return Delivered.Gone
+            }
+            StoreRead.Unavailable => return Delivered.Failed,
+        }
+        continue(attempt + 1u64)
+    }
+}
+
+// The library refuses a reply above 16 MiB; what does not fit comes with a poll after these are read.
+priv const POLL_BODY_BUDGET: u64 = 15_000_000u64
+
+// MAIL-19: every unread message in the box, oldest first. The caller holds the box lock and has
+// drained the box. .None when the store failed.
+priv fn take_unread(raw: u64, state: GateState, name: str, at: str) -> Option<Vec<PollMessage>>
+    needs { Nats, std.mem.Arena, std.sys.Stdio, std.sys.Clock }
+    fails { std.Malformed }
+{
+    let items: Vec<Held> = take_box(state, name)
+    let kept: Vec<Held> = []
+    let out: Vec<PollMessage> = []
+    let size: u64 = 0u64
+    let failed: bool = false
+    for item in move items {
+        if !failed { size += std.json.encode(item.message).len() + 64u64 }
+        if failed || size > POLL_BODY_BUDGET {
+            kept.push(move item)
+            continue
+        }
+        match mark_delivered_store(raw, state, item.message.id, at)? {
+            Delivered.Unread { deliveries } => {
+                // HTTP-24: the first delivery only, so a poll that returns mail again writes nothing.
+                if deliveries == 1u64 {
+                    log_mail("message delivered", item.message.id, item.message.from, item.message.to)
+                }
+                out.push(PollMessage {
+                    id: item.message.id.clone(), from: item.message.from.clone(), to: item.message.to.clone(),
+                    text: item.message.text.clone(), reply_to: item.message.reply_to.clone(),
+                    depth: item.message.depth, sent_at: item.message.sent_at.clone(), deliveries,
+                })
+                kept.push(move item)
+            }
+            Delivered.Gone => ack_message(raw, item.ack),
+            Delivered.Failed => {
+                failed = true
+                kept.push(move item)
+            }
+        }
+    }
+    put_box(state, name, move kept)
+    if failed { .None } else { .Some(move out) }
+}
+
+@derive(Eq)
+priv enum ReadOutcome { Read { id: str, state: str }, NotFound, Forbidden, Unavailable }
+
+// MAIL-25/26: under the box lock the record is written first, then the message leaves the box.
+priv fn read_message_store(raw: u64, gate: GateState, caller: str, id: str, at: str)
+    -> ReadOutcome
+    needs { Nats, std.mem.Arena, std.sys.Clock, std.sys.Stdio }
+    fails { std.Malformed }
+{
+    let box_lock: str = box_key(caller)
+    acquire_key(gate.locks, box_lock)
+    defer { release_key(gate.locks, box_lock) }
+    if !ensure_box(raw, caller)? { return ReadOutcome.Unavailable }
+    let key: str = state_key(id)
+    acquire_key(gate.locks, key)
+    defer { release_key(gate.locks, key) }
+    loop (attempt: u64 = 0u64) {
+        if attempt >= 16u64 { return ReadOutcome.Unavailable }
+        match get_record<MessageRecord>(raw, "state", id)? {
+            StoreRead.Found { value, revision } => {
+                if value.from != caller && value.to != caller { return ReadOutcome.NotFound }
+                if value.to != caller { return ReadOutcome.Forbidden }
+                let unread: bool = !value.times.contains("read")
+                let sender: str = value.from.clone()
+                let updated: MessageRecord = mark_read(move value, at)
+                let reached: str = updated.state.clone()
+                if update_record(raw, "state", id, updated, revision)? {
+                    if unread { log_mail("message read", id, sender, caller) }
+                    forget_held(raw, gate, caller, id)
+                    return ReadOutcome.Read { id: id.clone(), state: reached }
+                }
+            }
+            StoreRead.Missing | StoreRead.BadRecord { .. } => return ReadOutcome.NotFound,
+            StoreRead.Unavailable => return ReadOutcome.Unavailable,
+        }
+        continue(attempt + 1u64)
+    }
+}
+
+// MAIL-17: one write reaches read and answered and clears the deadline, then the original leaves
+// the box of its recipient. False when the store failed.
+priv fn answer_original(raw: u64, state: GateState, id: str, at: str) -> bool
+    needs { Nats, std.mem.Arena, std.sys.Clock, std.sys.Stdio }
+    fails { std.Malformed }
+{
+    let name: str = match get_record<MessageRecord>(raw, "state", id)? {
+        StoreRead.Found { value, .. } => value.to.clone(),
+        StoreRead.Missing | StoreRead.BadRecord { .. } => return true,
+        StoreRead.Unavailable => return false,
+    }
+    let box_lock: str = box_key(name)
+    acquire_key(state.locks, box_lock)
+    defer { release_key(state.locks, box_lock) }
+    let key: str = state_key(id)
+    acquire_key(state.locks, key)
+    defer { release_key(state.locks, key) }
+    loop (attempt: u64 = 0u64) {
+        if attempt >= 16u64 { return false }
+        match get_record<MessageRecord>(raw, "state", id)? {
+            StoreRead.Found { value, revision } => {
+                let unread: bool = !value.times.contains("read")
+                let sender: str = value.from.clone()
+                if update_record(raw, "state", id, mark_answered(move value, at), revision)? {
+                    if unread { log_mail("message read", id, sender, name) }
+                    forget_held(raw, state, name, id)
+                    return true
+                }
+            }
+            StoreRead.Missing | StoreRead.BadRecord { .. } => return true,
+            StoreRead.Unavailable => return false,
+        }
+        continue(attempt + 1u64)
+    }
+}

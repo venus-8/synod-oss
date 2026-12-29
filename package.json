@@ -1,0 +1,16 @@
+{
+  "name": "synod",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "status=0; for file in test/*.test.ts plugin/opencode.test.js; do bun test \"./$file\" || status=1; done; exit $status",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@nats-io/jetstream": "3.5.0",
+    "@nats-io/kv": "3.5.0",
+    "@nats-io/transport-node": "3.5.0",
+    "@types/bun": "1.5.0",
+    "typescript": "^5.9.0"
+  }
+}

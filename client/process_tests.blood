@@ -1,0 +1,55 @@
+namespace hub
+
+test "process command and liveness follow a real child through exit" {
+    provide { std.sys.Host } {
+        let expected_cwd = std.sys.Fs.resolve(".")?
+        let cmd = std.sys.command("sleep")
+        std.sys.arg(mut cmd, "30")
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        let pid = child.pid().to_i64()
+        let live = runs(pid)
+        let command = command_line(pid)
+        assert parent_pid() > 0
+        let child_cwd = working_directory(pid) ?? ""
+        assert child_cwd == expected_cwd
+        if std.os.linux() {
+            let .Some(stat) = process_stat(pid) else { assert false; return }
+            let fields = stat_tail(stat).clone().split(" ")
+            let started = fields.get_cloned(19) ?? ""
+            assert process_start_matches(pid, started)
+            assert !process_start_matches(pid, "1")
+            let start_ms = process_start_millis(pid)
+            let start_seconds = process_start_seconds(pid)
+            assert start_ms >= start_seconds * 1000u64
+            assert start_ms < start_seconds * 1000u64 + 1000u64
+            assert start_ms % 10u64 == 0u64
+        } else {
+            let started = process_start_identity(pid)
+            assert process_start_matches(pid, started)
+            assert !process_start_matches(pid, "Thu Jan 1 00:00:00 1970")
+        }
+        std.sys.IoChild.abort(move child)
+        assert live
+        assert command.contains("sleep")
+        assert !runs(pid)
+        assert command_line(pid).is_empty()
+    }
+}
+
+test "file holder query finds the process that owns a real descriptor" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("process-holder")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = "${std.r#test.TempDir.path(tmp)}/held"
+        std.sys.Fs.write_atomic(path, std.bytes.of_str("held").view_of())?
+        let .Some(nobody) = file_holders(path, "") else { assert false; return }
+        assert nobody.is_empty()
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+        let pid = std.sys.Process.pid().to_i64()
+        let .Some(holders) = file_holders(path, "") else { assert false; return }
+        let found = false
+        for holder in holders { if holder == pid { found = true } }
+        assert found
+        std.sys.Fs.close(move fd)?
+    }
+}

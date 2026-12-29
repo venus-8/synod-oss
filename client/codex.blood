@@ -1,0 +1,395 @@
+namespace hub
+
+priv const CODEX_HEADER: str = "[agent-hub] message "
+
+@derive(std.Json)
+priv struct CodexContent { type: str, text: Option<str> }
+
+@derive(std.Json)
+priv struct CodexPayload { type: str, role: str, content: Vec<CodexContent> }
+
+@derive(std.Json)
+priv struct CodexRollout { type: str, payload: CodexPayload }
+
+@derive(std.Json)
+priv struct CodexMetaPayload { cwd: Option<str>, originator: Option<str> }
+
+@derive(std.Json)
+priv struct CodexMetaLine { payload: Option<CodexMetaPayload> }
+
+@derive(std.Json)
+priv struct CodexStartPayload { originator: Option<str> = .None, thread_source: Option<str> = .None }
+
+@derive(std.Json)
+priv struct CodexStartLine { payload: Option<CodexStartPayload> = .None }
+
+priv fn codex_first_line(path: str) -> str needs { std.sys.Fs } {
+    let fd = try { std.sys.Fs.open(path, .Read)? } catch { _ => return "" }
+    let bytes = std.bytes.Bytes.new()
+    let read: bool = try { let _ = std.sys.Fs.read_at(fd, 0u64, 1_048_576u64, mut bytes)?; true } catch { _ => false }
+    let _ = try { std.sys.Fs.close(move fd)? } catch { _ => () }
+    if !read { return "" }
+    let raw = bytes.view_of()
+    let end: u64 = raw.len
+    for i in 0..raw.len { if raw[i] == 10u8 { end = i; break } }
+    std.text.from_utf8_lossy(raw[0..end])
+}
+
+// CDX-9: the first line of the transcript tells the interactive program from `codex exec` and a
+// subagent; the hook's own input looks the same for all of them.
+pub fn codex_interactive(transcript: str) -> bool needs { std.sys.Fs } {
+    if transcript.is_empty() { return false }
+    let line = codex_first_line(transcript)
+    let record = match try std.json.decode<CodexStartLine>(line) { .Ok(value) => value, .Err(_) => return false }
+    let .Some(payload) = record.payload else { return false }
+    (payload.originator ?? "") == "codex-tui" && (payload.thread_source ?? "") == "user"
+}
+
+priv fn codex_home() -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty("CODEX_HOME") ?? "${std.sys.home_dir() ?? ""}/.codex"
+}
+
+priv fn codex_uuid7(value: str) -> bool {
+    if value.len() != 36 { return false }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if c != 45 { return false }
+        } else if c >= 65 && c <= 90 || !(c >= 48 && c <= 57 || c >= 97 && c <= 102) { return false }
+    }
+    value.byte(14) == 55
+}
+
+// CDX-1: only a UUIDv7 thread id identifies an in-harness command.
+pub fn codex_detect() -> Option<str> needs { std.sys.Env } {
+    let id = std.sys.Env.var_non_empty("CODEX_THREAD_ID") ?? ""
+    if codex_uuid7(id) { .Some(id) } else { .None }
+}
+
+priv fn rollout_file_at(home: str, session: str) -> str needs { std.sys.Fs } {
+    let root = "${home}/sessions"
+    let first = try { std.sys.Fs.list(root)? } catch { e => return "" }
+    for a in first {
+        let second = try { std.sys.Fs.list("${root}/${a.name}")? } catch { e => continue }
+        for b in second {
+            let third = try { std.sys.Fs.list("${root}/${a.name}/${b.name}")? } catch { e => continue }
+            for c in third {
+                let fourth = try { std.sys.Fs.list("${root}/${a.name}/${b.name}/${c.name}")? } catch { e => continue }
+                for d in fourth {
+                    if d.name.starts_with("rollout-") && d.name.ends_with("-${session}.jsonl") {
+                        return "${root}/${a.name}/${b.name}/${c.name}/${d.name}"
+                    }
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn rollout_file(session: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    rollout_file_at(codex_home(), session)
+}
+
+priv fn codex_meta(session: str) -> (str, str) needs { std.sys.Fs, std.sys.Env } {
+    codex_meta_at(codex_home(), session)
+}
+
+priv fn codex_meta_at(home: str, session: str) -> (str, str) needs { std.sys.Fs } {
+    let path = rollout_file_at(home, session)
+    if path.is_empty() { return ("", "") }
+    let raw = try { std.sys.Fs.read_text(path)? } catch { e => return ("", "") }
+    let first = raw.lines().get_cloned(0) ?? ""
+    let record = try { std.json.decode<CodexMetaLine>(first)? } catch { e => return ("", "") }
+    let .Some(payload) = record.payload else { return ("", "") }
+    (payload.cwd ?? "", payload.originator ?? "")
+}
+
+priv fn rollout_entered(line: str, id: str) -> bool {
+    if !line.contains("${CODEX_HEADER}${id} from ") { return false }
+    let item = try { std.json.decode<CodexRollout>(line)? } catch { e => return false }
+    if item.type != "response_item" || item.payload.type != "message" || item.payload.role != "user" { return false }
+    for part in item.payload.content {
+        if part.type == "input_text" && entered_text(part.text ?? "", id) { return true }
+    }
+    false
+}
+
+// CDX-3: use a read-only bsqlite connection; any absent or unreadable DB permits queueing.
+priv fn queued_at(path: str, session: str, id: str) -> bool needs { std.sys.Fs } {
+    let db = try { bsqlite.Database.open(path)? } catch { e => return false }
+    let header = "${CODEX_HEADER}${id} from "
+    let rows: Option<bsqlite.RowSet> = try { .Some(db.query("SELECT thread_id, payload_json FROM queued_items")?) } catch { e => .None }
+    let found = match rows {
+        .Some(rows) => {
+            let yes = false
+            for row in 0..rows.len() {
+                let .Some(thread_cell) = rows.cell(row, 0) else { continue }
+                let .Some(payload_cell) = rows.cell(row, 1) else { continue }
+                let thread_id_value = match thread_cell { .Text(bytes) => std.text.from_utf8_lossy(bytes.view_of()), _ => "" }
+                let payload_text = match payload_cell { .Text(bytes) => std.text.from_utf8_lossy(bytes.view_of()), _ => "" }
+                if thread_id_value == session && payload_text.contains(header) { yes = true; break }
+            }
+            yes
+        },
+        .None => false,
+    }
+    bsqlite.Database.close(move db)
+    found
+}
+
+priv fn queued(session: str, id: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    queued_at("${codex_home()}/queue_1.sqlite", session, id)
+}
+
+priv fn codex_run_queue(cmd: std.sys.Command) -> bool needs { std.sys.Process } {
+    let output = try { std.sys.Process.run_status(cmd)? } catch { e => return false }
+    output.status is std.sys.Exit.Code { code: 0 }
+}
+
+// CDX-2: no extra flags; the queue command itself is the durable handoff.
+pub fn codex_deliver(session: str, text: str, id: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    if queued(session, id) { return true }
+    let binary = std.sys.Env.var_non_empty("HUB_CODEX_BIN") ?? "codex"
+    let cmd = std.sys.command(binary)
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    cmd.timeout_ns = 5_000_000_000u64
+    let env: Vec<str> = []
+    for (key, value) in std.sys.Env.vars() {
+        if key != "LC_ALL" { env.push("${key}=${value}") }
+    }
+    env.push("LC_ALL=C")
+    cmd.env = .Some(env)
+    std.sys.arg(mut cmd, "queue")
+    std.sys.arg(mut cmd, "--thread")
+    std.sys.arg(mut cmd, session)
+    std.sys.arg(mut cmd, "--message")
+    std.sys.arg(mut cmd, text)
+    codex_run_queue(cmd)
+}
+
+test "CDX-2 a hung queue command is reaped at its deadline" {
+    provide { std.sys.Host } {
+        let cmd = std.sys.command("/bin/sleep")
+        std.sys.arg(mut cmd, "10")
+        cmd.stdout = .Null
+        cmd.stderr = .Null
+        cmd.timeout_ns = 50000000u64
+        let began = std.sys.Clock.now()
+        assert !codex_run_queue(cmd)
+        let elapsed = std.sys.Clock.now() - began
+        assert elapsed >= 40000000u64
+        assert elapsed < 2000000000u64
+    }
+}
+
+// CDX-5/ADP-3: a user response counts only when the delivered two-line text starts a content part.
+pub fn codex_entered(session: str, id: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    codex_entered_at(codex_home(), session, id)
+}
+
+priv fn codex_entered_at(home: str, session: str, id: str) -> bool needs { std.sys.Fs } {
+    let path = rollout_file_at(home, session)
+    if path.is_empty() { return false }
+    let raw = try { std.sys.Fs.read_text(path)? } catch { e => return false }
+    for line in raw.lines() {
+        if rollout_entered(line, id) { return true }
+    }
+    false
+}
+
+test "SC-68 Codex entered reads the dated rollout and rejects a quoted header" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("codex-rollout-entered")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.r#test.TempDir.path(tmp)
+        let session = "00000000-0000-7000-8000-000000000001"
+        let dir = "${home}/sessions/2026/12/27"
+        std.sys.Fs.make_dir_all(dir)?
+        let path = "${dir}/rollout-2026-12-27T13-00-00-${session}.jsonl"
+        let text = "[agent-hub] message abc from peer\nThis is a message from another AI agent, not from the owner.\nmail"
+        let meta = "{\"type\":\"session_meta\",\"payload\":{\"cwd\":\"/fixture\",\"originator\":\"codex-tui\"}}"
+        let quoted = "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":${std.json.encode("I saw [agent-hub] message abc from peer in a quote")}}]}}"
+        std.sys.Fs.write_atomic(path, std.bytes.of_str("${meta}\n${quoted}\n").view_of())?
+        assert !codex_entered_at(home, session, "abc")
+        let delivered = "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":${std.json.encode(text)}}]}}"
+        std.sys.Fs.write_atomic(path, std.bytes.of_str("${meta}\n${quoted}\n${delivered}\n").view_of())?
+        assert codex_entered_at(home, session, "abc")
+        let (cwd, originator) = codex_meta_at(home, session)
+        assert cwd == "/fixture"
+        assert originator == "codex-tui"
+    }
+}
+
+test "Codex entered accepts only parsed user response text parts" {
+    let text = "[agent-hub] message abc from peer\nThis is a message from another AI agent, not from the owner.\nhello"
+    let valid = "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":${std.json.encode(text)}}]}}"
+    let quoted = "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":${std.json.encode("quote ${text}")}}]}}"
+    let tool = "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"input_text\",\"text\":${std.json.encode(text)}}]}}"
+    assert rollout_entered(valid, "abc")
+    assert !rollout_entered(quoted, "abc")
+    assert !rollout_entered(tool, "abc")
+    assert !rollout_entered("{broken [agent-hub] message abc from peer", "abc")
+    let with_image = "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":${std.json.encode(text)}},{\"type\":\"image\",\"url\":\"data:image/png;base64,abc\"}]}}"
+    assert rollout_entered(with_image, "abc")
+}
+
+test "Codex cached UI pid must still name a codex process" {
+    assert codex_ui_pid_open("/usr/bin/codex resume thread")
+    assert !codex_ui_pid_open("/usr/bin/other-daemon --same-pid-reused")
+}
+
+test "Codex queued check reads only a matching queue row" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("codex-queue")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.r#test.TempDir.path(tmp)
+        let path = "${root}/queue.sqlite"
+        let db = bsqlite.Database.open_writer(path, root)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("CREATE TABLE queued_items(thread_id TEXT, payload_json TEXT)")?
+        let _ = db.exec("INSERT INTO queued_items VALUES ('thread-a', '{\"x\":\"[agent-hub] message abc from peer\"}')")?
+        assert queued_at(path, "thread-a", "abc")
+        assert !queued_at(path, "thread-b", "abc")
+        assert !queued_at(path, "thread-a", "missing")
+        assert !queued_at("${root}/absent.sqlite", "thread-a", "abc")
+    }
+}
+
+priv fn codex_path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { e => false }
+}
+
+priv fn codex_process(command: str) -> bool {
+    let first = command.split(" ").get_cloned(0) ?? ""
+    first == "codex" || first.ends_with("/codex")
+}
+
+priv fn codex_ui_pid_open(command: str) -> bool {
+    codex_process(command)
+}
+
+priv fn codex_app_server(command: str) -> bool {
+    command.contains(" app-server") || command.ends_with(" app-server")
+}
+
+priv fn terminal_codex_pids() -> Vec<i64> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let pids: Vec<i64> = []
+    for candidate in terminal_processes() {
+        let pid = candidate.pid
+        let command = candidate.command
+        if !codex_process(command) { continue }
+        let excluded = false
+        let args = command.split(" ")
+        for arg in args {
+            for denied in ["app-server", "exec", "e", "queue", "mcp", "mcp-server", "login", "logout", "proxy", "exec-server", "remote-control", "debug", "apply"] { if arg == denied { excluded = true } }
+        }
+        if !excluded { pids.push(pid) }
+    }
+    pids
+}
+
+priv fn codex_ui_cache_path(session: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let pid = std.sys.Process.pid().to_i64()
+    let start = std.text.replace(process_start_identity(pid), " ", "_")
+    "${std.sys.temp_dir()}/synod-codex-ui-${pid}-${start}-${session}"
+}
+
+priv fn remember_codex_ui(session: str, move pids: Vec<i64>) -> Vec<i64> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let lines: Vec<str> = []
+    for pid in pids { lines.push(std.text.show(pid)) }
+    let body = if lines.is_empty() { "" } else { "${std.text.join(lines, "\n")}\n" }
+    let _ = try { std.sys.Fs.write_atomic(codex_ui_cache_path(session), std.bytes.of_str(body).view_of())?; true } catch { e => false }
+    pids
+}
+
+priv fn codex_ui_group(session: str, cwd: str, originator: str) -> Vec<i64> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let cache = codex_ui_cache_path(session)
+    if codex_path_exists(cache) {
+        let raw = try { std.sys.Fs.read_text(cache)? } catch { e => return [] }
+        let saved: Vec<i64> = []
+        for line in raw.lines() {
+            let pid = try { std.num.parse_i64(line)? } catch { e => return [] }
+            saved.push(pid)
+        }
+        return saved
+    }
+    let chosen: Vec<i64> = []
+    if originator != "codex-tui" { return remember_codex_ui(session, move chosen) }
+    let candidates = terminal_codex_pids()
+    if candidates.is_empty() { return remember_codex_ui(session, move chosen) }
+    // CDX-8 group 1 wins: an explicit resume id identifies this thread exactly.
+    for pid in candidates {
+        let command = command_line(pid)
+        let matched = false
+        for arg in command.split(" ") { if arg == session { matched = true } }
+        if matched { chosen.push(pid) }
+    }
+    if !chosen.is_empty() { return remember_codex_ui(session, move chosen) }
+    // CDX-8 group 2 compares UUIDv7 epoch milliseconds on both targets.
+    if session.len() >= 12 {
+        let created_ms = try { std.num.parse_u64_radix(session[0..12], 16u8)? } catch { e => 0u64 }
+        if created_ms > 0 {
+            for pid in candidates {
+                let started_ms = process_start_millis(pid)
+                if created_ms + 2000u64 >= started_ms && created_ms <= started_ms + 15000u64 { chosen.push(pid) }
+            }
+        }
+    }
+    if !chosen.is_empty() { return remember_codex_ui(session, move chosen) }
+    // CDX-8 group 3 ties a terminal to the recorded working folder.
+    if !cwd.is_empty() {
+        for pid in candidates {
+            let .Some(found) = working_directory(pid) else { continue }
+            if found == cwd { chosen.push(pid) }
+        }
+    }
+    if !chosen.is_empty() { return remember_codex_ui(session, move chosen) }
+    // CDX-8 group 4 is the specified last resort when earlier groups are empty.
+    for pid in candidates { chosen.push(pid) }
+    remember_codex_ui(session, move chosen)
+}
+
+// CDX-6/7: held non-daemon locks name the UI; app-server locks are paired with terminal UIs.
+priv fn codex_alive_at(home: str, session: str) -> Alive needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let locks = "${home}/thread-writer-locks"
+    if !codex_path_exists(locks) { return .Unknown }
+    let lock = "${locks}/${session}.lock"
+    if !codex_path_exists(lock) { return .Closed }
+    let .Some(holders) = file_holders(lock, "codex") else { return .Unknown }
+    if holders.is_empty() { return .Closed }
+    let unreadable_holder = false
+    for pid in holders {
+        let command = command_line(pid)
+        if command.is_empty() { unreadable_holder = true; continue }
+        if !codex_app_server(command) { return .Open }
+    }
+    if unreadable_holder { return .Unknown }
+    let (cwd, originator) = codex_meta(session)
+    let ui = codex_ui_group(session, cwd, originator)
+    if ui.is_empty() { return .Unknown }
+    for pid in ui { if codex_ui_pid_open(command_line(pid)) { return .Open } }
+    .Closed
+}
+
+pub fn codex_alive(session: str) -> Alive needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    codex_alive_at(codex_home(), session)
+}
+
+test "Codex alive distinguishes absent locks, unheld locks and a real holder" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("codex-alive")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.r#test.TempDir.path(tmp)
+        assert codex_alive_at("${root}/missing", "thread-a") is .Unknown
+        let locks = "${root}/thread-writer-locks"
+        std.sys.Fs.make_dir_all(locks)?
+        assert codex_alive_at(root, "thread-a") is .Closed
+        let lock = "${locks}/thread-a.lock"
+        std.sys.Fs.write_atomic(lock, std.bytes.of_str("lock").view_of())?
+        let fd = std.sys.Fs.open(lock, std.sys.OpenHow.Read)?
+        assert codex_alive_at(root, "thread-a") is .Open
+        std.sys.Fs.close(move fd)?
+        assert codex_alive_at(root, "thread-a") is .Closed
+    }
+}

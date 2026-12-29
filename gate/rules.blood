@@ -1,0 +1,491 @@
+// Pure validation shared by gate handlers and mail record transitions.
+namespace synod_gate
+
+@derive(Copy, Eq)
+pub enum State { Accepted, Delivered, Read, Unanswered, Answered }
+
+@derive(Copy, Eq)
+pub enum ReplyCheck { Allowed { depth: u64 }, NotParty, NotRecipient, Notice, WrongRecipient, TooDeep }
+
+@derive(Copy, Eq)
+pub enum SessionCheck { Registered, Unregistered, Replaced, Unavailable }
+
+priv fn valid_name(s: str) -> bool {
+    if s.len() == 0u64 || s.len() > 40u64 || s == "hub" { return false }
+    for i in 0u64..s.len() {
+        let c: u8 = s.byte(i)
+        if !((c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 45u8) { return false }
+    }
+    true
+}
+
+priv fn valid_id(s: str) -> bool {
+    if s.len() == 0u64 || s.len() > 64u64 { return false }
+    for i in 0u64..s.len() {
+        let c: u8 = s.byte(i)
+        let alpha: bool = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+        if !(alpha || (c >= 48u8 && c <= 57u8) || c == 45u8 || c == 95u8) { return false }
+    }
+    true
+}
+
+priv fn valid_path_id(s: str) -> bool {
+    if s.starts_with("notice-") {
+        if s.len() <= 7u64 { return false }
+        valid_id(s[7u64..s.len()])
+    } else {
+        valid_id(s)
+    }
+}
+
+// HTTP-27: `host:port`, the port from 1 to 65535. A host with `:` in it stands in `[ ]`. nats.c takes
+// almost any string and only never connects, so a typing mistake would look like NATS being down.
+priv fn valid_nats_address(s: str) -> bool {
+    let colon: u64 = s.len()
+    for i in 0u64..s.len() {
+        let c: u8 = s.byte(i)
+        if c == 32u8 || (c >= 9u8 && c <= 13u8) { return false }
+        if c == 58u8 { colon = i }
+    }
+    if colon == 0u64 || colon + 1u64 >= s.len() { return false }
+    let port: u64 = 0u64
+    for i in colon + 1u64..s.len() {
+        let c: u8 = s.byte(i)
+        if c < 48u8 || c > 57u8 { return false }
+        port = port * 10u64 + (c - 48u8).to_u64()
+        if port > 65535u64 { return false }
+    }
+    if port == 0u64 { return false }
+    let bracketed: bool = s.byte(0u64) == 91u8
+    if bracketed && (colon < 3u64 || s.byte(colon - 1u64) != 93u8) { return false }
+    let from: u64 = if bracketed { 1u64 } else { 0u64 }
+    let to: u64 = if bracketed { colon - 1u64 } else { colon }
+    for i in from..to {
+        let c: u8 = s.byte(i)
+        if c == 93u8 { return false }
+        if !bracketed && (c == 58u8 || c == 47u8 || c == 91u8) { return false }
+    }
+    true
+}
+
+priv fn char_count(s: str) -> u64 {
+    let count: u64 = 0u64
+    for _c in s.chars() { count += 1u64 }
+    count
+}
+
+priv fn valid_message_text(s: str) -> bool {
+    if s.is_empty() || s.len() > 8192u64 { return false }
+    for i in 0u64..s.len() { if s.byte(i) == 0u8 { return false } }
+    true
+}
+
+priv fn token_equal(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let diff: u8 = 0u8
+    for i in 0u64..a.len() { diff |= a.byte(i) ^ b.byte(i) }
+    diff == 0u8
+}
+
+priv fn valid_session(s: str) -> bool { char_count(s) >= 1u64 && char_count(s) <= 200u64 }
+
+// MAIL-38: listeners add an eight digit lower-case hex join nonce to the stable session id.
+priv fn session_base(s: str) -> str {
+    if s.len() < 9u64 || s.byte(s.len() - 9u64) != 46u8 { return s.clone() }
+    for i in s.len() - 8u64..s.len() {
+        let c: u8 = s.byte(i)
+        if !((c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)) { return s.clone() }
+    }
+    s[0u64..s.len() - 9u64]
+}
+
+// MAIL-4: expiry does not revoke a session; register/leave changes its stored holder.
+priv fn check_session(entry: Option<NameRecord>, session: str) -> SessionCheck {
+    let .Some(value) = entry else { return SessionCheck.Unregistered }
+    if value.session == .Some(session.clone()) { SessionCheck.Registered } else { SessionCheck.Replaced }
+}
+
+// MAIL-11: reply checks are ordered and the recipient is always the original sender.
+priv fn check_reply(original: MessageRecord, caller: str, to: Option<str>) -> ReplyCheck {
+    if caller != original.from && caller != original.to { return ReplyCheck.NotParty }
+    if caller != original.to { return ReplyCheck.NotRecipient }
+    if original.from == "hub" { return ReplyCheck.Notice }
+    if to.is_some() && to != .Some(original.from.clone()) { return ReplyCheck.WrongRecipient }
+    if original.depth >= 20u64 { return ReplyCheck.TooDeep }
+    ReplyCheck.Allowed { depth: original.depth + 1u64 }
+}
+
+priv fn notice_stage(original: MessageRecord) -> str {
+    if original.times.contains("read") { "read" }
+    else if original.times.contains("delivered") { "delivered" }
+    else { "accepted" }
+}
+
+priv fn notice_text(id: str, recipient: str, stage: str, online: bool) -> str {
+    let presence: str = if online { "online" } else { "absent" }
+    "No answer in time to your message $id to $recipient. Last stage reached: $stage. $recipient is $presence now. Do not reply to this notice."
+}
+
+priv fn notice_id(id: str) -> str { "notice-$id" }
+
+// MAIL-12: the persisted accepted record exists before JetStream confirms publish.
+priv fn new_message_record(
+    id: str,
+    sender: str,
+    recipient: str,
+    reply_to: Option<str>,
+    depth: u64,
+    sent_at: str,
+    now_ms: u64,
+    answer_within_ms: Option<u64>,
+    online: bool,
+) -> MessageRecord {
+    let times: Map<str, str> = Map.new()
+    times.insert("accepted", sent_at.clone())
+    let due: Option<u64> = match answer_within_ms {
+        .Some(millis) => .Some(now_ms + millis),
+        .None => .None,
+    }
+    MessageRecord {
+        id: id.clone(), from: sender.clone(), to: recipient.clone(), reply_to: reply_to.clone(),
+        depth, state: "accepted", times, deliveries: 0u64, stored: false, due,
+        first: FirstAnswer { state: "accepted", recipient: if online { "online" } else { "absent" } },
+    }
+}
+
+priv fn mark_stored(move record: MessageRecord) -> MessageRecord {
+    record.stored = true
+    record
+}
+
+priv fn notice_due(record: MessageRecord, now: u64) -> bool {
+    record.stored && record.due is .Some(deadline) && deadline <= now && record.state != "answered"
+}
+
+priv fn parse_wait_ms(s: str) -> Option<u64> {
+    if s.is_empty() { return .Some(0u64) }
+    let dot: bool = false
+    let after_dot: bool = false
+    let whole: u64 = 0u64
+    let fraction: u64 = 0u64
+    let fraction_digits: u64 = 0u64
+    for i in 0u64..s.len() {
+        let c: u8 = s.byte(i)
+        if c == 46u8 && !dot && i > 0u64 {
+            dot = true
+        } else if c >= 48u8 && c <= 57u8 {
+            let digit: u64 = (c - 48u8).to_u64()
+            if dot {
+                after_dot = true
+                if fraction_digits < 3u64 {
+                    fraction = fraction * 10u64 + digit
+                    fraction_digits += 1u64
+                }
+            } else {
+                whole = whole * 10u64 + digit
+                if whole > 55u64 { return .None }
+            }
+        } else {
+            return .None
+        }
+    }
+    if dot && !after_dot { return .None }
+    if fraction_digits == 1u64 { fraction *= 100u64 }
+    if fraction_digits == 2u64 { fraction *= 10u64 }
+    let ms: u64 = whole * 1000u64 + fraction
+    if ms > 55000u64 { .None } else { .Some(ms) }
+}
+
+priv fn register_name(
+    move entry: NameRecord,
+    session: str,
+    harness: str,
+    expires: u64,
+    last_seen: str,
+) -> Option<NameRecord> {
+    if entry.replaced.contains(session.clone()) { return .None }
+    if entry.session is .Some(previous) && previous != session {
+        let count: u64 = entry.replaced.len()
+        entry.replaced = if count > 49u64 { entry.replaced.slice(count - 49u64, count) } else { entry.replaced }
+        entry.replaced.push(previous.clone())
+    }
+    entry.session = .Some(session.clone())
+    entry.harness = harness.clone()
+    entry.expires = expires
+    entry.last_seen = last_seen.clone()
+    .Some(move entry)
+}
+
+priv fn name_held(entry: NameRecord, now: u64) -> bool {
+    entry.session.is_some() && entry.expires > now
+}
+
+// MAIL-3: leave clears ownership but does not put the departing session in replaced; `last_seen`
+// stays the time of the last register (STO-10).
+priv fn leave_name(move entry: NameRecord, session: str) -> Option<NameRecord> {
+    if entry.session is .Some(holder) && holder != session { return .None }
+    entry.session = .None
+    entry.expires = 0u64
+    .Some(move entry)
+}
+
+priv fn state_rank(s: State) -> u8 {
+    match s {
+        .Accepted => 0u8,
+        .Delivered => 1u8,
+        .Read => 2u8,
+        .Unanswered => 3u8,
+        .Answered => 4u8,
+    }
+}
+
+priv fn advance_state(current: State, next: State) -> State {
+    if state_rank(next) > state_rank(current) { next } else { current }
+}
+
+priv fn state_text(s: State) -> str {
+    match s {
+        .Accepted => "accepted",
+        .Delivered => "delivered",
+        .Read => "read",
+        .Unanswered => "unanswered",
+        .Answered => "answered",
+    }
+}
+
+priv fn parse_state(s: str) -> Option<State> {
+    match s {
+        "accepted" => .Some(State.Accepted),
+        "delivered" => .Some(State.Delivered),
+        "read" => .Some(State.Read),
+        "unanswered" => .Some(State.Unanswered),
+        "answered" => .Some(State.Answered),
+        _ => .None,
+    }
+}
+
+priv fn reach_state(move record: MessageRecord, next: State, at: str) -> MessageRecord {
+    let key: str = state_text(next).clone()
+    if !record.times.contains(key.clone()) { record.times.insert(key.clone(), at.clone()) }
+    if parse_state(record.state) is .Some(current) {
+        record.state = state_text(advance_state(current, next)).clone()
+    }
+    record
+}
+
+// MAIL-20/25/26: writes to the record precede the caller's NATS acknowledgement.
+priv fn mark_delivered(move record: MessageRecord, at: str) -> MessageRecord {
+    record.deliveries += 1u64
+    reach_state(move record, State.Delivered, at)
+}
+
+priv fn mark_read(move record: MessageRecord, at: str) -> MessageRecord {
+    reach_state(move record, State.Read, at)
+}
+
+priv fn mark_unanswered(move record: MessageRecord, at: str) -> MessageRecord {
+    record.due = .None
+    reach_state(move record, State.Unanswered, at)
+}
+
+priv fn mark_answered(move record: MessageRecord, at: str) -> MessageRecord {
+    record.due = .None
+    let read = reach_state(move record, State.Read, at)
+    reach_state(move read, State.Answered, at)
+}
+
+test "mail names and ids follow the spec alphabets and bounds" {
+    assert valid_name("agent-9")
+    assert !valid_name("")
+    assert !valid_name("hub")
+    assert !valid_name("Agent")
+    assert !valid_name("has space")
+    assert !valid_id("")
+    assert valid_id("A_z-9")
+    assert !valid_id("notice/1")
+    assert valid_path_id("notice-m1")
+    assert !valid_path_id("notice-")
+}
+
+test "message state only advances" {
+    assert advance_state(State.Read, State.Delivered) == State.Read
+    assert advance_state(State.Read, State.Answered) == State.Answered
+}
+
+test "text validation counts bytes for the mail cap and rejects NUL" {
+    assert char_count("é🙂") == 2u64
+    assert valid_message_text("hello")
+    assert !valid_message_text("")
+    assert !valid_message_text("a\u{0000}b")
+}
+
+test "token comparison checks every byte when lengths match" {
+    assert token_equal("token", "token")
+    assert !token_equal("token", "t0ken")
+    assert !token_equal("token", "token-")
+}
+
+test "a NATS address is a host and a port from 1 to 65535" {
+    assert valid_nats_address("127.0.0.1:4222")
+    assert valid_nats_address("nats.example:1")
+    assert valid_nats_address("[::1]:65535")
+    for bad in ["", "[", "[::1", "a b:c d", "host", "host:", ":4222", "host:0", "host:65536", "[]:4222", "::1:4222", "nats://host:4222"] {
+        assert !valid_nats_address(bad)
+    }
+}
+
+test "HTTP duration parsing accepts plain decimals only" {
+    assert parse_wait_ms("") == .Some(0u64)
+    assert parse_wait_ms("1.25") == .Some(1250u64)
+    assert parse_wait_ms("55") == .Some(55000u64)
+    assert parse_wait_ms("55.1") is .None
+    assert parse_wait_ms("1e2") is .None
+    assert parse_wait_ms("-1") is .None
+    assert parse_wait_ms("1.") is .None
+    assert parse_wait_ms(".1") is .None
+    assert parse_wait_ms(".") is .None
+}
+
+test "name replacement records prior holders and rejects them" {
+    let entry: NameRecord = NameRecord {
+        session: .None, harness: "codex", expires: 0u64, last_seen: "t0", replaced: [],
+    }
+    let first_opt = register_name(move entry, "s1", "codex", 10u64, "t1")
+    assert first_opt.is_some()
+    if first_opt is .Some(first) {
+        assert name_held(first, 9u64)
+        let second_opt = register_name(move first, "s2", "claude", 20u64, "t2")
+        assert second_opt.is_some()
+        if second_opt is .Some(second) {
+            assert second.replaced.contains("s1")
+            assert register_name(move second, "s1", "codex", 30u64, "t3").is_none()
+        }
+    }
+}
+
+test "leave clears a current holder but does not blacklist its session" {
+    let entry: NameRecord = NameRecord {
+        session: .Some("s1"), harness: "codex", expires: 10u64, last_seen: "t0", replaced: [],
+    }
+    assert leave_name(move entry, "other").is_none()
+    let current: NameRecord = NameRecord {
+        session: .Some("s1"), harness: "codex", expires: 10u64, last_seen: "t0", replaced: [],
+    }
+    let left = leave_name(move current, "s1")
+    assert left.is_some()
+    if left is .Some(value) {
+        assert value.session.is_none()
+        assert value.expires == 0u64 && value.last_seen == "t0"
+        assert !value.replaced.contains("s1")
+    }
+}
+
+test "delivery increments on every return and answer clears its deadline" {
+    let times: Map<str, str> = Map.new()
+    times.insert("accepted", "t0")
+    let record: MessageRecord = MessageRecord {
+        id: "m3", from: "a", to: "b", reply_to: .None, depth: 0u64,
+        state: "accepted", times, deliveries: 0u64, stored: true, due: .Some(12u64),
+        first: FirstAnswer { state: "accepted", recipient: "online" },
+    }
+    let delivered = mark_delivered(move record, "t1")
+    let again = mark_delivered(move delivered, "t2")
+    assert again.deliveries == 2u64
+    let answered = mark_answered(move again, "t3")
+    assert answered.state == "answered"
+    assert answered.due.is_none()
+    assert answered.times.lookup("read") == .Some("t3")
+    assert answered.times.lookup("answered") == .Some("t3")
+}
+
+test "reply rules preserve order and cap depth at twenty" {
+    let original: MessageRecord = MessageRecord {
+        id: "m4", from: "alice", to: "bob", reply_to: .None, depth: 19u64,
+        state: "accepted", times: Map.new(), deliveries: 0u64, stored: true, due: .None,
+        first: FirstAnswer { state: "accepted", recipient: "online" },
+    }
+    assert check_reply(original, "stranger", .None) == ReplyCheck.NotParty
+    assert check_reply(original, "alice", .None) == ReplyCheck.NotRecipient
+    assert check_reply(original, "bob", .Some("other")) == ReplyCheck.WrongRecipient
+    assert check_reply(original, "bob", .None) == ReplyCheck.Allowed { depth: 20u64 }
+    let too_deep: MessageRecord = MessageRecord {
+        id: "m5", from: "alice", to: "bob", reply_to: .None, depth: 20u64,
+        state: "accepted", times: Map.new(), deliveries: 0u64, stored: true, due: .None,
+        first: FirstAnswer { state: "accepted", recipient: "online" },
+    }
+    assert check_reply(too_deep, "bob", .None) == ReplyCheck.TooDeep
+}
+
+test "notice stage and wording use current recipient presence" {
+    let times: Map<str, str> = Map.new()
+    times.insert("accepted", "t0")
+    times.insert("read", "t2")
+    let original: MessageRecord = MessageRecord {
+        id: "m6", from: "alice", to: "bob", reply_to: .None, depth: 0u64,
+        state: "read", times, deliveries: 1u64, stored: true, due: .Some(1u64),
+        first: FirstAnswer { state: "accepted", recipient: "online" },
+    }
+    assert notice_stage(original) == "read"
+    assert notice_id("m6") == "notice-m6"
+    assert notice_text("m6", "bob", "read", true) == "No answer in time to your message m6 to bob. Last stage reached: read. bob is online now. Do not reply to this notice."
+}
+
+test "poll session ignores TTL but distinguishes missing and replaced names" {
+    assert check_session(.None, "s1") == SessionCheck.Unregistered
+    let expired: NameRecord = NameRecord {
+        session: .Some("s1"), harness: "codex", expires: 0u64, last_seen: "t0", replaced: [],
+    }
+    assert check_session(.Some(expired), "s1") == SessionCheck.Registered
+    let replaced: NameRecord = NameRecord {
+        session: .Some("s2"), harness: "claude", expires: 100u64, last_seen: "t1", replaced: ["s1"],
+    }
+    assert check_session(.Some(replaced), "s1") == SessionCheck.Replaced
+}
+
+test "join journal removes only a valid lower-case eight hex nonce" {
+    assert session_base("agent-session.1a2b3c4d") == "agent-session"
+    assert session_base("agent-session.1A2b3c4d") == "agent-session.1A2b3c4d"
+    assert session_base("agent-session.abcd") == "agent-session.abcd"
+}
+
+test "accepted message records start unstored and become notice eligible only after publish" {
+    let record: MessageRecord = new_message_record(
+        "m7", "alice", "bob", .None, 0u64, "t0", 1000u64, .Some(1000u64), false,
+    )
+    assert record.state == "accepted"
+    assert !record.stored
+    assert record.first.recipient == "absent"
+    assert !notice_due(record, 1999u64)
+    let stored = mark_stored(move record)
+    assert notice_due(stored, 2000u64)
+}
+
+test "typed JSON record helpers roundtrip through a real JetStream bucket" {
+    provide { Nats, std.mem.Arena } {
+        let out: ConnOut = ConnOut { raw: 0u64 }
+        assert Nats.connect(mut out, c"nats://127.0.0.1:14223", c"", c"") == 0i32
+        assert ensure_bucket(out.raw, "gate_state_test", 691200000000000i64)?
+        let entry: NameRecord = NameRecord {
+            session: .Some("s-json"), harness: "codex", expires: 123u64,
+            last_seen: "2026-12-27T00:00:00.000Z", replaced: [],
+        }
+        assert put_record(out.raw, "gate_state_test", "name", entry)?
+        assert !create_record(out.raw, "gate_state_test", "name", entry)?
+        let keys = list_keys(out.raw, "gate_state_test")?
+        assert keys.is_some()
+        if keys is .Some(values) { assert values.contains("name") }
+        match get_record<NameRecord>(out.raw, "gate_state_test", "name")? {
+            StoreRead.Found { value, revision } => {
+                assert value.session == .Some("s-json")
+                assert update_record(out.raw, "gate_state_test", "name", value, revision)?
+                assert !update_record(out.raw, "gate_state_test", "name", value, revision)?
+            }
+            _ => assert false,
+        }
+        assert get_record<NameRecord>(out.raw, "gate_state_test", "absent")? is StoreRead.Missing
+        assert get_record<NameRecord>(out.raw, "no_such_bucket", "name")? is StoreRead.Unavailable
+        assert Nats.kv_put(out.raw, c"gate_state_test", c"broken", c"not-json") == 0i32
+        assert get_record<NameRecord>(out.raw, "gate_state_test", "broken")? is StoreRead.BadRecord { .. }
+        Nats.destroy(out.raw)
+    }
+}

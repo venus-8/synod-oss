@@ -1,0 +1,103 @@
+namespace hub
+
+// ADP-4..8: every adapter run inherits cwd/environment and has the contract's hard limit.
+priv fn external_cmd(s: Settings, args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command(s.external_adapter.clone())
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    cmd.timeout_ns = 30_000_000_000u64
+    cmd
+}
+
+priv fn external_name_ok(value: str) -> bool {
+    if value.is_empty() || value.len() > 16u64 { return false }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') { return false }
+    }
+    value != "codex" && value != "claude" && value != "opencode"
+}
+
+priv fn external_session_ok(value: str) -> bool {
+    if value.is_empty() || value.len() > 150u64 { return false }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '.' || c == '-') { return false }
+    }
+    true
+}
+
+pub fn external_adapter_name(s: Settings) -> Result<str, str> needs { std.sys.Process } {
+    if s.external_adapter.is_empty() { return .Err("") }
+    if !s.external_adapter.starts_with("/") { return .Err("hub adapter ${s.external_adapter} must be an absolute executable path") }
+    let output = match try std.sys.Process.run_status(external_cmd(s.clone(), ["name"])) {
+        .Ok(value) => value,
+        .Err(_) => return .Err("cannot run hub adapter ${s.external_adapter}"),
+    }
+    let name = output.stdout.trim()
+    if output.status is .Code { code: 0u8 } && external_name_ok(name) {
+        .Ok(name.clone())
+    } else {
+        .Err("hub adapter ${s.external_adapter} returned no valid name")
+    }
+}
+
+pub fn external_detect(s: Settings) -> Option<str> needs { std.sys.Process } {
+    if s.external_adapter.is_empty() { return .None }
+    let output = match try std.sys.Process.run_status(external_cmd(s.clone(), ["detect"])) {
+        .Ok(value) => value,
+        .Err(_) => return .None,
+    }
+    let session = output.stdout.trim()
+    if output.stdout.contains("\n") && !output.stdout.ends_with("\n") { return .None }
+    if output.stdout[0..output.stdout.len() - if output.stdout.ends_with("\n") { 1u64 } else { 0u64 }].contains("\n") { return .None }
+    if output.status is .Code { code: 0u8 } && external_session_ok(session) { .Some(session.clone()) } else { .None }
+}
+
+pub fn external_ready(s: Settings, session: str) -> Option<str> needs { std.sys.Process } {
+    let args: Vec<str> = ["ready", session.clone()]
+    let output = match try std.sys.Process.run_status(external_cmd(s.clone(), args)) {
+        .Ok(value) => value,
+        .Err(_) => return .Some("external adapter did not answer"),
+    }
+    if output.status is .Code { code: 0u8 } { .None } else {
+        let reason = output.stdout.trim()
+        .Some(if reason.is_empty() { "external adapter is not ready" } else { reason.clone() })
+    }
+}
+
+pub fn external_alive(s: Settings, session: str) -> Alive needs { std.sys.Process } {
+    let args: Vec<str> = ["alive", session.clone()]
+    let output = match try std.sys.Process.run_status(external_cmd(s.clone(), args)) { .Ok(value) => value, .Err(_) => return .Unknown }
+    if !(output.status is .Code { code: 0u8 }) { return .Unknown }
+    match output.stdout.trim() { "open" => .Open, "closed" => .Closed, _ => .Unknown }
+}
+
+pub fn external_entered(s: Settings, session: str, id: str) -> bool needs { std.sys.Process } {
+    let args: Vec<str> = ["entered", session.clone(), id.clone()]
+    match try std.sys.Process.run_status(external_cmd(s.clone(), args)) {
+        .Ok(output) => output.status is .Code { code: 0u8 },
+        .Err(_) => false,
+    }
+}
+
+pub fn external_deliver(s: Settings, session: str, id: str, text: str) -> bool needs { std.sys.Process } {
+    let args: Vec<str> = ["deliver", session.clone(), id.clone()]
+    let cmd = external_cmd(s, args)
+    let options = std.sys.SpawnOptions.piped()
+    options.stdout = std.sys.Stream.Null
+    options.stderr = std.sys.Stream.Null
+    let child = match try std.sys.spawn_io(cmd, options) { .Ok(value) => value, .Err(_) => return false }
+    let wrote = try { child.write_all(text)?; true } catch { _ => false }
+    if !wrote { child.abort(); return false }
+    child.close_stdin()
+    let code = try { child.close_exit()? } catch { _ => return false }
+    code is .Code { code: 0u8 }
+}
+
+test "ADP-4 validates external adapter names and session ids" {
+    assert external_name_ok("fake-harness")
+    assert !external_name_ok("codex")
+    assert !external_name_ok("BadName")
+    assert external_session_ok("session_Abc-1")
+    assert !external_session_ok("bad session")
+}

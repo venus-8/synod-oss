@@ -1,0 +1,295 @@
+// Key locks, and the task that opens the store, sends due notices and removes idle boxes
+// (MAIL-29 to MAIL-43).
+namespace synod_gate
+
+pub fn acquire_key(locks: view std.sync.Shared<std.sync.Mutex<Map<str, bool>>>, key: str)
+    needs { std.sys.Clock }
+{
+    loop {
+        let acquired: bool = std.sync.Shared.with_mutex<Map<str, bool>, bool>(locks, |mut values: Map<str, bool>| -> bool {
+            if values.get_cloned(key) ?? false { false }
+            else { values.insert(key.clone(), true); true }
+        })
+        if acquired { return }
+        std.sys.Clock.sleep(std.time.millis(1i64))
+    }
+}
+
+pub fn release_key(locks: view std.sync.Shared<std.sync.Mutex<Map<str, bool>>>, key: str) {
+    std.sync.Shared.with_mutex<Map<str, bool>, ()>(locks, |mut values: Map<str, bool>| {
+        let _ = values.remove(key)
+    })
+}
+
+pub fn poll_key(request_id: u64) -> str { "poll:$request_id" }
+pub fn box_key(name: str) -> str { "box:$name" }
+pub fn name_key(name: str) -> str { "names:$name" }
+pub fn state_key(id: str) -> str { "state:$id" }
+pub fn send_key(id: str) -> str { "send:$id" }
+
+priv fn stop_requested(stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with(stop, |value: std.sync.Atomic<bool>| -> bool {
+        std.sync.Atomic.load(value, std.sync.Ordering.Acquire)
+    })
+}
+
+priv fn acquire_key_while_running(
+    locks: view std.sync.Shared<std.sync.Mutex<Map<str, bool>>>,
+    key: str,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>,
+) -> bool needs { std.sys.Clock } {
+    loop {
+        if stop_requested(stop) { return false }
+        let acquired: bool = std.sync.Shared.with_mutex<Map<str, bool>, bool>(locks, |mut values: Map<str, bool>| -> bool {
+            if values.get_cloned(key) ?? false { false }
+            else { values.insert(key.clone(), true); true }
+        })
+        if acquired { return true }
+        std.sys.Clock.sleep(std.time.millis(1i64))
+    }
+}
+
+priv fn drain_locked(raw: u64, state: GateState, name: str) -> bool
+    needs { Nats, std.mem.Arena, std.sys.Stdio, std.sys.Clock }
+    fails { std.Malformed }
+{
+    let key: str = box_key(name)
+    acquire_key(state.locks, key)
+    defer { release_key(state.locks, key) }
+    drain_box(raw, state, name)?
+}
+
+// MAIL-41/42: makes what is missing, arms the notices and takes every box into memory. It is done
+// once what a former process had taken is back in its box, or after 10 s.
+priv fn open_store(raw: u64, state: GateState, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> bool
+    needs { Nats, std.mem.Arena, std.sys.Stdio, std.sys.Clock }
+    fails { std.Malformed }
+{
+    if !ensure_store(raw)? { return false }
+    let .Some(ids) = list_keys(raw, "state")? else { return false }
+    for id in ids.view_of() {
+        if stop_requested(stop) { return false }
+        match get_record<MessageRecord>(raw, "state", id)? {
+            StoreRead.Found { value, .. } => {
+                if value.stored && value.due is .Some(at) { arm_notice(state, id, at) }
+            }
+            StoreRead.Missing => (),
+            StoreRead.BadRecord { .. } => log_line("warn", "skipping malformed state record"),
+            StoreRead.Unavailable => return false,
+        }
+    }
+    let .Some(names) = list_boxes(raw) else { return false }
+    for name in names.view_of() {
+        if stop_requested(stop) || !drain_locked(raw, state, name)? { return false }
+    }
+    let began: u64 = std.sys.Clock.now()
+    loop {
+        let missing: u64 = 0u64
+        for name in names.view_of() {
+            if stop_requested(stop) { return false }
+            let c_name: std.ffi.CStr = std.ffi.CStr.from_str(name)?
+            let pending: i64 = Nats.consumer_ack_pending(raw, c_name)
+            if pending < 0i64 || held_count(state, name) < pending.to_u64() {
+                missing += 1u64
+                if !drain_locked(raw, state, name)? { return false }
+            }
+        }
+        if missing == 0u64 || std.sys.Clock.now() - began >= 10_000_000_000u64 { return true }
+        std.sys.Clock.sleep(std.time.millis(100i64))
+    }
+}
+
+// MAIL-35/36: each box is checked and removed under its lock.
+priv fn cleanup_idle_boxes(raw: u64, state: GateState, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> bool
+    needs { Nats, std.mem.Arena, std.sys.Clock } fails { std.Malformed }
+{
+    let .Some(names) = list_boxes(raw) else { return false }
+    for name in names.view_of() {
+        if stop_requested(stop) { return false }
+        let key: str = box_key(name)
+        if !acquire_key_while_running(state.locks, key, stop) { return false }
+        defer { release_key(state.locks, key) }
+        let c_name: std.ffi.CStr = std.ffi.CStr.from_str(name)?
+        let removed: i32 = Nats.cleanup_idle_consumer(raw, c_name)
+        if removed < 0i32 { return false }
+        if removed == 1i32 { let _ = take_box(state, name) }
+    }
+    true
+}
+
+pub fn background_run(raw: u64, move state: GateState, stop: view std.sync.Shared<std.sync.Atomic<bool>>)
+    needs { Nats, std.mem.Arena, std.sys.Clock, std.sys.Stdio }
+{
+    defer { GateState.release(move state) }
+    let opened: bool = false
+    let next_cleanup_ms: u64 = 0u64
+    // HTTP-25: what the log last said of the connection.
+    let connected: bool = false
+    let seen: bool = false
+    let unreachable_told: bool = false
+    let began: u64 = std.sys.Clock.now()
+    loop {
+        if stop_requested(stop) { return }
+        // MAIL-41: a refused login ends a nats.c connection for good, so dial again.
+        Nats.reopen_if_closed(raw)
+        let up: bool = connection_ready(raw)
+        if up != connected {
+            if !up { log_line("warn", "NATS connection lost") }
+            else if seen { log_line("info", "NATS connection back") }
+            else { log_line("info", "NATS connected") }
+            connected = up
+            if up { seen = true }
+        } else if !seen && !unreachable_told && std.sys.Clock.now() - began >= 5_000_000_000u64 {
+            log_line("warn", "NATS unreachable")
+            unreachable_told = true
+        }
+        let failure: i32 = Nats.take_async_error(raw)
+        if failure != 0i32 { log_nats_error(failure) }
+        if !up {
+            set_ready(state, 0u64)
+            std.sys.Clock.sleep(std.time.millis(50i64))
+            continue
+        }
+        if !store_usable(raw, state) {
+            // MAIL-43: after the connection was lost, look whether the store still is what it was.
+            set_ready(state, 0u64)
+            let epoch: u64 = Nats.epoch(raw)
+            let kept: Option<bool> = if !opened { .Some(false) } else {
+                try { store_kept(raw)? } catch { std.Malformed { .. } => .None }
+            }
+            let usable: bool = match kept {
+                .None => false,
+                .Some(true) => true,
+                .Some(false) => {
+                    opened = false
+                    forget_memory(state)
+                    try { open_store(raw, state, stop)? } catch { std.Malformed { .. } => false }
+                }
+            }
+            if !usable {
+                std.sys.Clock.sleep(std.time.millis(100i64))
+                continue
+            }
+            opened = true
+            set_ready(state, epoch + 1u64)
+            next_cleanup_ms = 0u64
+        }
+        for id in due_notices(state, current_ms()).view_of() {
+            if stop_requested(stop) { return }
+            let now: u64 = current_ms()
+            let done: bool = try { fire_notice(raw, state, id, now, at_ms(now))? }
+                catch { std.Malformed { .. } => false }
+            if done { disarm_notice(state, id) }
+        }
+        let now: u64 = current_ms()
+        if now >= next_cleanup_ms {
+            let cleaned: bool = try { cleanup_idle_boxes(raw, state, stop)? } catch { std.Malformed { .. } => false }
+            if cleaned { next_cleanup_ms = now + 3_600_000u64 }
+            else {
+                log_line("warn", "idle consumer cleanup failed; retrying soon")
+                next_cleanup_ms = now + 5000u64
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(100i64))
+    }
+}
+
+test "key locks exclude same-key work while allowing different keys" {
+    let locks = std.sync.Shared.new_mutex<Map<str, bool>>(Map.new())
+    let active = std.sync.Shared.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64))
+    let same_active = std.sync.Shared.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64))
+    let peak = std.sync.Shared.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64))
+    let overlap = std.sync.Shared.new<std.sync.Atomic<bool>>(std.sync.Atomic.new<bool>(false))
+    let jobs: Vec<u64> = Vec.new()
+    for i in 0u64..24u64 { jobs.push(i) }
+    provide { std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_for(jobs.view_of(), |i: u64| -> () {
+            let key: str = if i < 12u64 { "box:shared" } else { "box:other" }
+            acquire_key(locks, key)
+            let now_active: u64 = active.with(|cell: std.sync.Atomic<u64>| -> u64 {
+                std.sync.Atomic.fetch_add(cell, 1u64, std.sync.Ordering.AcqRel) + 1u64
+            })
+            loop {
+                let old_peak: u64 = peak.with(|cell: std.sync.Atomic<u64>| -> u64 {
+                    std.sync.Atomic.load(cell, std.sync.Ordering.Acquire)
+                })
+                if old_peak >= now_active { break }
+                let exchanged: bool = peak.with(|cell: std.sync.Atomic<u64>| -> bool {
+                    let (_, ok) = std.sync.Atomic.compare_exchange(cell, old_peak, now_active, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+                    ok
+                })
+                if exchanged { break }
+            }
+            if i < 12u64 {
+                let before: u64 = same_active.with(|cell: std.sync.Atomic<u64>| -> u64 {
+                    std.sync.Atomic.fetch_add(cell, 1u64, std.sync.Ordering.AcqRel)
+                })
+                if before > 0u64 {
+                    overlap.with(|cell: std.sync.Atomic<bool>| { std.sync.Atomic.store(cell, true, std.sync.Ordering.Release) })
+                }
+            }
+            std.sys.Clock.sleep(std.time.millis(4i64))
+            active.with(|cell: std.sync.Atomic<u64>| { std.sync.Atomic.fetch_sub(cell, 1u64, std.sync.Ordering.AcqRel) })
+            if i < 12u64 {
+                same_active.with(|cell: std.sync.Atomic<u64>| { std.sync.Atomic.fetch_sub(cell, 1u64, std.sync.Ordering.AcqRel) })
+            }
+            release_key(locks, key)
+        })
+    }
+    let had_overlap: bool = overlap.with(|cell: std.sync.Atomic<bool>| -> bool { std.sync.Atomic.load(cell, std.sync.Ordering.Acquire) })
+    let different_keys_overlapped: bool = peak.with(|cell: std.sync.Atomic<u64>| -> bool { std.sync.Atomic.load(cell, std.sync.Ordering.Acquire) > 1u64 })
+    std.sync.Shared.release_mutex<Map<str, bool>>(move locks)
+    std.sync.Shared.release<std.sync.Atomic<u64>>(move active)
+    std.sync.Shared.release<std.sync.Atomic<u64>>(move same_active)
+    std.sync.Shared.release<std.sync.Atomic<u64>>(move peak)
+    std.sync.Shared.release<std.sync.Atomic<bool>>(move overlap)
+    assert !had_overlap
+    assert different_keys_overlapped
+}
+
+test "background key waits notice stop within one second" {
+    provide { std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let locks = std.sync.Shared.new_mutex<Map<str, bool>>(Map.new())
+        let stop = std.sync.Shared.new<std.sync.Atomic<bool>>(std.sync.Atomic.new<bool>(false))
+        acquire_key(locks, "box:held")
+        let began: u64 = std.sys.Clock.now()
+        let acquired: bool = scope {
+            let waiter = fork { acquire_key_while_running(locks, "box:held", stop) }
+            std.sys.Clock.sleep(std.time.millis(10i64))
+            std.sync.Shared.with(stop, |value: std.sync.Atomic<bool>| {
+                std.sync.Atomic.store(value, true, std.sync.Ordering.Release)
+            })
+            std.tasks.Task.join<bool, std.tasks.NoError>(move waiter).ok() ?? true
+        }
+        let elapsed: u64 = std.sys.Clock.now() - began
+        release_key(locks, "box:held")
+        std.sync.Shared.release<std.sync.Atomic<bool>>(move stop)
+        std.sync.Shared.release_mutex<Map<str, bool>>(move locks)
+        assert !acquired
+        assert elapsed < 1_000_000_000u64
+    }
+}
+
+test "idle cleanup removes only consumers whose names no longer exist" {
+    provide { Nats, std.mem.Arena, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let out: ConnOut = ConnOut { raw: 0u64 }
+        assert Nats.connect(mut out, c"nats://127.0.0.1:14223", c"", c"") == 0i32
+        assert ensure_store(out.raw)?
+        let known: str = "cleanup-known-${current_ms()}"
+        let stale: str = "cleanup-stale-${current_ms()}"
+        assert ensure_box(out.raw, known)?
+        assert ensure_box(out.raw, stale)?
+        assert create_record(out.raw, "names", known, NameRecord {
+            session: .None, harness: "codex", expires: 0u64,
+            last_seen: "2026-12-27T00:00:00.000Z", replaced: [],
+        })?
+        let state: GateState = GateState.new()
+        defer { GateState.release(move state) }
+        let stop = std.sync.Shared.new<std.sync.Atomic<bool>>(std.sync.Atomic.new<bool>(false))
+        defer { std.sync.Shared.release<std.sync.Atomic<bool>>(move stop) }
+        assert cleanup_idle_boxes(out.raw, state, stop)?
+        let .Some(names) = list_boxes(out.raw) else { assert false; return }
+        assert names.contains(known) && !names.contains(stale)
+        Nats.destroy(out.raw)
+    }
+}

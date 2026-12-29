@@ -1,0 +1,5 @@
+// The release this gate was built from (HTTP-21). The image build writes this file again with the
+// release tag (../Dockerfile, SYNOD_VERSION); any other build is not a release.
+namespace synod_gate
+
+pub const VERSION: str = "dev"

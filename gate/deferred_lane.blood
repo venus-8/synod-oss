@@ -1,0 +1,270 @@
+// HTTP-4/MAIL-22: keep long polls pending until the gate knows their final HTTP status.
+namespace synod_gate
+
+priv const DEFERRED_POLL_LIMIT: u64 = 512u64
+
+priv struct DeferredPoll {
+    priv request_id: u64,
+    priv conn: http.ConnId,
+    priv name: str,
+    priv query: Option<str>,
+    priv since_ms: u64,
+}
+
+priv struct DeferredLaneState {
+    priv reactor_id: Option<u64>,
+    priv wake: Option<http.OffloadWake>,
+    priv closed: bool,
+    priv pending: Vec<DeferredPoll>,
+    priv ready: Vec<http.OffloadResult<http.Outcome>>,
+}
+
+/// Shared poll table and completion queue used by [[DeferredLane]] and its single poll task.
+pub struct DeferredPolls {
+    priv state: std.sync.Shared<std.sync.Mutex<DeferredLaneState>>,
+}
+
+/// Creates the bounded deferred-poll table.
+pub fn DeferredPolls.new() -> DeferredPolls {
+    DeferredPolls {
+        state: std.sync.Shared.new_mutex<DeferredLaneState>(DeferredLaneState {
+            reactor_id: Option.None,
+            wake: Option.None,
+            closed: false,
+            pending: Vec.new(),
+            ready: Vec.new(),
+        }),
+    }
+}
+
+/// Shares the waiter table with its reactor lane and poll task.
+pub fn DeferredPolls.share(polls: DeferredPolls) -> DeferredPolls {
+    DeferredPolls { state: std.sync.Shared.share<std.sync.Mutex<DeferredLaneState>>(polls.state) }
+}
+
+/// Reactor-facing bounded lane for requests that need a deferred response.
+pub struct DeferredLane {
+    priv state: std.sync.Shared<std.sync.Mutex<DeferredLaneState>>,
+    priv token: str,
+}
+
+priv fn deferred_zeroize_response(mut res: http.Response) {
+    std.text.zeroize(mut res.content_type)
+    std.text.zeroize(mut res.headers)
+    let body: http.Body = std.mem.replace<http.Body>(mut res.body, http.Body.Empty)
+    match move body {
+        http.Body.Empty | http.Body.SizedEmpty(_) => (),
+        http.Body.Text(text) => std.text.zeroize(mut text),
+        http.Body.Bytes(bytes) => std.crypto.Wipe.wipe_in_place(mut bytes),
+    }
+}
+
+priv fn deferred_zeroize_outcome(move outcome: http.Outcome) {
+    match move outcome {
+        http.Outcome.Reply(res) => deferred_zeroize_response(mut res),
+        http.Outcome.Abort => (),
+        _ => (),
+    }
+}
+
+priv fn deferred_lane_release(move lane: DeferredLane) {
+    std.sync.Shared.release_mutex_with<DeferredLaneState>(move lane.state, |move st: DeferredLaneState| {
+        let DeferredLaneState { reactor_id: _, wake, closed: _, pending, ready } = move st
+        match move wake { .Some(w) => w.release(), .None => () }
+        std.Vec.drain_with<DeferredPoll>(move pending, |move _item: DeferredPoll| ())
+        std.Vec.drain_with<http.OffloadResult<http.Outcome>>(move ready, |move item: http.OffloadResult<http.Outcome>| {
+            let http.OffloadResult { conn: _, value } = move item
+            deferred_zeroize_outcome(move value)
+        })
+    })
+}
+
+pub fn DeferredPolls.release(move polls: DeferredPolls) {
+    deferred_lane_release(DeferredLane { state: move polls.state, token: "" })
+}
+
+/// Returns the reactor-facing worker lane for deferred polls.
+pub fn DeferredPolls.lane(move polls: DeferredPolls, token: str) -> DeferredLane {
+    let lane: DeferredLane = DeferredLane { state: std.sync.Shared.share<std.sync.Mutex<DeferredLaneState>>(polls.state), token: token.clone() }
+    DeferredPolls.release(move polls)
+    lane
+}
+
+/// Snapshot of one pending poll for the single background poll task.
+pub struct DeferredPollMeta {
+    pub request_id: u64,
+    pub conn: http.ConnId,
+    pub name: str,
+    pub query: Option<str>,
+    pub since_ms: u64,
+}
+
+priv fn deferred_wake(state: std.sync.Shared<std.sync.Mutex<DeferredLaneState>>) -> Option<http.OffloadWake> {
+    std.sync.Shared.with_mutex<DeferredLaneState, Option<http.OffloadWake>>(state, |mut st: DeferredLaneState| -> Option<http.OffloadWake> {
+        match st.wake { .Some(w) => Option.Some(w.share()), .None => Option.None }
+    })
+}
+
+priv fn deferred_ready(state: std.sync.Shared<std.sync.Mutex<DeferredLaneState>>, conn: http.ConnId, move outcome: http.Outcome) {
+    std.sync.Shared.with_mutex<DeferredLaneState, ()>(state, |mut st: DeferredLaneState| {
+        st.ready.push(http.OffloadResult { conn, value: move outcome })
+    })
+    if deferred_wake(state) is .Some(wake) { wake.signal(); wake.release() }
+}
+
+// A call the lane refuses itself, without a pending poll.
+priv fn deferred_refuse(state: std.sync.Shared<std.sync.Mutex<DeferredLaneState>>, conn: http.ConnId, req: http.Request, move reply: http.Response)
+    needs { std.sys.Clock, std.sys.Stdio }
+{
+    let outcome: http.Outcome = http.Outcome.Reply(move reply)
+    log_outcome(outcome, call_of(req), req.header("X-Synod-Name") ?? "", .None)
+    deferred_ready(state, conn, move outcome)
+}
+
+priv fn deferred_remove(polls: DeferredPolls, request_id: u64) -> Option<DeferredPoll> {
+    std.sync.Shared.with_mutex<DeferredLaneState, Option<DeferredPoll>>(polls.state, |mut st: DeferredLaneState| -> Option<DeferredPoll> {
+        let previous: Vec<DeferredPoll> = std.mem.replace<Vec<DeferredPoll>>(mut st.pending, Vec.new())
+        let found: Option<DeferredPoll> = Option.None
+        for item in move previous {
+            if item.request_id == request_id && found is Option.None {
+                found = Option.Some(move item)
+            } else {
+                st.pending.push(move item)
+            }
+        }
+        found
+    })
+}
+
+/// Finishes one pending poll and wakes the reactor. Returns false if the client already left.
+pub fn DeferredPolls.complete(polls: DeferredPolls, request_id: u64, move outcome: http.Outcome) -> bool {
+    let .Some(item) = deferred_remove(polls, request_id) else { return false }
+    deferred_ready(polls.state, item.conn, move outcome)
+    true
+}
+
+/// Returns the pending poll metadata for the single background poll task.
+pub fn DeferredPolls.pending(polls: DeferredPolls) -> Vec<DeferredPollMeta> {
+    std.sync.Shared.with_mutex<DeferredLaneState, Vec<DeferredPollMeta>>(polls.state, |mut st: DeferredLaneState| -> Vec<DeferredPollMeta> {
+        let out: Vec<DeferredPollMeta> = []
+        for item in st.pending.view_of() {
+            out.push(DeferredPollMeta {
+                request_id: item.request_id,
+                conn: item.conn,
+                name: item.name.clone(),
+                query: item.query.clone(),
+                since_ms: item.since_ms,
+            })
+        }
+        out
+    })
+}
+
+/// Reports whether a poll is still pending before its task performs a store operation.
+pub fn DeferredPolls.is_pending(polls: DeferredPolls, request_id: u64) -> bool {
+    std.sync.Shared.with_mutex<DeferredLaneState, bool>(polls.state, |mut st: DeferredLaneState| -> bool {
+        for item in st.pending.view_of() { if item.request_id == request_id { return true } }
+        false
+    })
+}
+
+/// Removes a disconnected poll without queuing an HTTP response.
+pub fn DeferredPolls.cancel(polls: DeferredPolls, request_id: u64) -> bool {
+    deferred_remove(polls, request_id).is_some()
+}
+
+priv fn deferred_store_request(lane: DeferredLane, meta: http.RequestMeta, move name: str, move query: Option<str>, since_ms: u64) -> bool {
+    std.sync.Shared.with_mutex<DeferredLaneState, bool>(lane.state, |mut st: DeferredLaneState| -> bool {
+        if st.closed || st.pending.len() + st.ready.len() >= DEFERRED_POLL_LIMIT { return false }
+        st.pending.push(DeferredPoll { request_id: meta.request_id, conn: meta.conn_id, name, query, since_ms })
+        true
+    })
+}
+
+/// Implements the HTTP worker lane with a bounded waiter table and reactor completion queue.
+///
+/// Only the token is checked here (HTTP-10 #2); the poll task runs the later checks in order.
+pub layer DeferredLane.Live(move lane: DeferredLane): http.WorkerLane needs { std.sys.Clock, std.sys.Stdio } {
+    defer deferred_lane_release(move lane)
+    fn is_active() -> bool { true }
+    fn is_closed() -> bool {
+        std.sync.Shared.with_mutex<DeferredLaneState, bool>(lane.state, |mut st: DeferredLaneState| -> bool { st.closed })
+    }
+    fn max_response_bytes() -> u64 { http.DEFAULT_WORKER_MAX_RESPONSE_BYTES }
+    fn claim_reactor(reactor_id: u64, move wake: http.OffloadWake) -> bool {
+        let (accepted, old): (bool, Option<http.OffloadWake>) = std.sync.Shared.with_mutex<DeferredLaneState, (bool, Option<http.OffloadWake>)>(lane.state, |mut st: DeferredLaneState| -> (bool, Option<http.OffloadWake>) {
+            if st.closed || (st.reactor_id is .Some(owner) && owner != reactor_id) { return (false, Option.None) }
+            let old: Option<http.OffloadWake> = std.mem.replace<Option<http.OffloadWake>>(mut st.wake, Option.Some(wake.share()))
+            st.reactor_id = Option.Some(reactor_id)
+            (true, move old)
+        })
+        match move old {
+            .Some(previous) => previous.release(),
+            .None => (),
+        }
+        wake.release()
+        accepted
+    }
+    fn release_reactor(reactor_id: u64) {
+        let old: Option<http.OffloadWake> = std.sync.Shared.with_mutex<DeferredLaneState, Option<http.OffloadWake>>(lane.state, |mut st: DeferredLaneState| -> Option<http.OffloadWake> {
+            if st.reactor_id != Option.Some(reactor_id) { return Option.None }
+            st.reactor_id = Option.None
+            st.closed = true
+            st.pending.clear()
+            st.ready.clear()
+            std.mem.replace<Option<http.OffloadWake>>(mut st.wake, Option.None)
+        })
+        match move old {
+            .Some(w) => w.release(),
+            .None => (),
+        }
+    }
+    fn try_submit(reactor_id: u64, conn: http.ConnId, meta: http.RequestMeta, move req: http.Request, move body: http.CompletedBody) -> Result<(), (http.Overloaded, http.Request)> {
+        let _ = conn
+        let _ = body
+        let owns_reactor: bool = std.sync.Shared.with_mutex<DeferredLaneState, bool>(lane.state, |mut st: DeferredLaneState| -> bool {
+            !st.closed && st.reactor_id == Option.Some(reactor_id)
+        })
+        if !owns_reactor {
+            return Result.Err((http.Overloaded { in_flight: lane.in_flight(), max_in_flight: DEFERRED_POLL_LIMIT, retry_after_secs: Option.Some(1u64) }, move req))
+        }
+        if !token_equal(req.bearer() ?? "", lane.token) {
+            deferred_refuse(lane.state, meta.conn_id, req, error_reply(401u16, "unauthorized", "Send the configured bearer token."))
+            if req.rx.cap() > 0u64 { req.rx.zeroize() }
+            return Result.Ok(())
+        }
+        // HEAD reaches the GET route; any other method is unknown.
+        if req.route_id != 8u32 || req.match_status != 200u16 || req.head.method is http.Method.Head {
+            deferred_refuse(lane.state, meta.conn_id, req, not_found("No such gate call."))
+            if req.rx.cap() > 0u64 { req.rx.zeroize() }
+            return Result.Ok(())
+        }
+        let name: str = req.header("X-Synod-Name") ?? ""
+        let query: Option<str> = match try std.text.from_utf8_slice(req.query()) {
+            .Ok(text) => .Some(text.clone()),
+            .Err(_) => .None,
+        }
+        if !deferred_store_request(lane, meta, move name, move query, current_ms()) {
+            deferred_refuse(lane.state, meta.conn_id, req, unavailable_reply())
+        }
+        if req.rx.cap() > 0u64 { req.rx.zeroize() }
+        Result.Ok(())
+    }
+    fn drain_into(reactor_id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
+        std.sync.Shared.with_mutex<DeferredLaneState, u64>(lane.state, |mut st: DeferredLaneState| -> u64 {
+            if st.reactor_id != Option.Some(reactor_id) { return 0u64 }
+            let ready: Vec<http.OffloadResult<http.Outcome>> = std.mem.replace<Vec<http.OffloadResult<http.Outcome>>>(mut st.ready, Vec.new())
+            let count: u64 = ready.len()
+            for item in move ready { out.push(item) }
+            count
+        })
+    }
+    fn in_flight() -> u64 {
+        std.sync.Shared.with_mutex<DeferredLaneState, u64>(lane.state, |mut st: DeferredLaneState| -> u64 { st.pending.len() + st.ready.len() })
+    }
+}
+
+/// Number of admitted polls still waiting or queued for reactor delivery.
+pub fn DeferredLane.in_flight(lane: DeferredLane) -> u64 {
+    std.sync.Shared.with_mutex<DeferredLaneState, u64>(lane.state, |mut st: DeferredLaneState| -> u64 { st.pending.len() + st.ready.len() })
+}

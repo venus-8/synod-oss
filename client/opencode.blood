@@ -1,0 +1,172 @@
+namespace hub
+
+priv const OPC_SESSION_PREFIX: str = "SYNOD_OPENCODE"
+
+@derive(std.Json)
+priv struct OpencodeInfo { role: str }
+
+@derive(std.Json)
+priv struct OpencodePart { type: str, text: Option<str> }
+
+@derive(std.Json)
+priv struct OpencodeMessage { info: OpencodeInfo, parts: Vec<OpencodePart> }
+
+priv struct OpencodeReply { status: u16, body: str }
+
+@derive(Copy)
+priv enum OpencodeConnectFailure { Missing, Refused, Other }
+
+priv fn opencode_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { e => false }
+}
+
+priv fn opencode_socket(state_dir: str, session: str) -> (str, str) {
+    let parts = session.split(":")
+    let id = parts.get_cloned(0) ?? ""
+    let tag = parts.get_cloned(1) ?? ""
+    (id, "${state_dir}/oc-${tag}.sock")
+}
+
+priv fn opencode_valid(value: str) -> bool {
+    let parts = value.split(":")
+    let id = parts.get_cloned(0) ?? ""
+    let tag = parts.get_cloned(1) ?? ""
+    if parts.len() != 2 || !id.starts_with("ses_") || id.len() <= 4 || tag.is_empty() { return false }
+    let dash = try { tag.find("-")? } catch { e => return false }
+    if dash == 0 || dash + 1 >= tag.len() { return false }
+    for c in id[4..].chars() { if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9') { return false } }
+    for c in tag[0..dash].chars() { if c < '0' || c > '9' { return false } }
+    for c in tag[dash + 1..].chars() { if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { return false } }
+    true
+}
+
+// OPC-6: the plugin's tag routes the command to one session's private socket.
+pub fn opencode_detect() -> Option<str> needs { std.sys.Env } {
+    let value = std.sys.Env.var_non_empty(OPC_SESSION_PREFIX) ?? ""
+    if opencode_valid(value) { .Some(value) } else { .None }
+}
+
+priv fn unix_http(socket: str, method: str, path: str, body: str) -> (Option<OpencodeReply>, Option<OpencodeConnectFailure>) needs { std.os.Libc, std.sys.Net, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 5000000000u64
+    let fd = try { std.os.unix_connect_nonblocking(socket)? } catch {
+        std.os.Errno { code } if code == std.os.ENOENT => return (.None, .Some(.Missing)),
+        std.os.Errno { code } if code == std.os.ECONNREFUSED => return (.None, .Some(.Refused)),
+        e => return (.None, .Some(.Other)),
+    }
+    let result = opencode_on_fd(fd, method, path, body, deadline)
+    std.sys.Net.close_quiet(move fd)
+    (result, .None)
+}
+
+priv fn opencode_on_fd(fd: std.os.Fd, method: str, path: str, body: str, deadline: u64) -> Option<OpencodeReply> needs { std.sys.Net, std.sys.Clock } {
+    let _ = try { std.sys.Net.set_nonblocking(fd, true)? } catch { e => return .None }
+    let body_bytes = std.bytes.of_str(body)
+    let request: str = "${method} /${path} HTTP/1.1\r\nHost: opencode\r\nConnection: close\r\nContent-Length: ${body_bytes.len()}\r\n\r\n${body}"
+    let request_bytes = std.bytes.Bytes.from_vec(std.bytes.of_str(request))
+    let sent = 0u64
+    while sent < request_bytes.len() {
+        if std.sys.Clock.now() >= deadline { return .None }
+        let n = try { std.sys.Net.send_from(fd, request_bytes, sent)? } catch {
+            std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. } => 0u64,
+            e => return .None,
+        }
+        if n == 0u64 { std.sys.Clock.sleep(std.time.millis(5i64)) }
+        sent = sent + n
+    }
+    let response = std.bytes.Bytes.new()
+    loop {
+        if std.sys.Clock.now() >= deadline { return .None }
+        let ready = try { std.sys.Net.readable(fd)? } catch { e => return .None }
+        if ready == 0 {
+            std.sys.Clock.sleep(std.time.nanos(10000000))
+            continue
+        }
+        let n = try { std.sys.Net.recv(fd, mut response)? } catch { e => return .None }
+        if n == 0 { break }
+        let raw = response.to_str() ?? ""
+        if complete_http(raw) { return parse_opencode_reply(raw) }
+    }
+    let raw = response.to_str() ?? ""
+    if complete_http(raw) { parse_opencode_reply(raw) } else { .None }
+}
+
+priv fn complete_http(raw: str) -> bool {
+    let split = try { raw.find("\r\n\r\n")? } catch { e => return false }
+    let headers = raw[0..split].clone()
+    let body = raw[split + 4..]
+    let length: Option<u64> = .None
+    for line in headers.lines() {
+        let low = std.text.lower(line)
+        if low.starts_with("content-length:") { length = try { .Some(std.num.parse_u64(line[15..].trim())?) } catch { e => .None } }
+    }
+    let body_bytes = std.bytes.of_str(body)
+    if length is .Some(n) { body_bytes.len() == n } else { false }
+}
+
+priv fn parse_opencode_reply(raw: str) -> Option<OpencodeReply> {
+    let split = try { raw.find("\r\n\r\n")? } catch { e => return .None }
+    let header = raw[0..split].clone()
+    let first = header.lines().get_cloned(0) ?? ""
+    let words = first.split(" ")
+    let code = try { std.num.parse_u64(words.get_cloned(1) ?? "")? } catch { e => return .None }
+    if code < 100u64 || code > 599u64 { return .None }
+    .Some(OpencodeReply { status: code.to_u16(), body: raw[split + 4..].clone() })
+}
+
+test "opencode HTTP parsing keeps wide bodies and rejects out of range statuses" {
+    let large: str = "x".clone()
+    for _ in 0..1048577u64 { large.push("x") }
+    let raw = "HTTP/1.1 200 OK\r\nContent-Length: ${large.len()}\r\n\r\n${large}"
+    assert complete_http(raw)
+    let .Some(reply) = parse_opencode_reply(raw) else { assert false; return }
+    assert reply.status == 200u16
+    assert reply.body.len() == large.len()
+    assert parse_opencode_reply("HTTP/1.1 999 Odd\r\nContent-Length: 0\r\n\r\n").is_none()
+}
+
+// OPC-8: POST hands the exact message bytes to the plugin SDK, with a five-second deadline; the
+// HTTP status is returned so the listener can name it in the log.
+pub fn opencode_delivery_status(state_dir: str, session: str, text: str) -> Option<u16> needs { std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Clock } {
+    if !opencode_valid(session) { return .None }
+    let (id, socket) = opencode_socket(state_dir, session)
+    if !opencode_exists(socket) { return .None }
+    let (.Some(reply), _) = unix_http(socket, "POST", id, text) else { return .None }
+    .Some(reply.status)
+}
+
+// OPC-9: only the user's own message part with the exact two-line text counts.
+pub fn opencode_entered(state_dir: str, session: str, id: str) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Clock } {
+    if !opencode_valid(session) { return false }
+    let (sid, socket) = opencode_socket(state_dir, session)
+    let (.Some(reply), _) = unix_http(socket, "GET", "${sid}/messages", "") else { return false }
+    if reply.status < 200 || reply.status >= 300 { return false }
+    let messages = try { std.json.decode<Vec<OpencodeMessage>>(reply.body)? } catch { e => return false }
+    for message in messages {
+        if message.info.role != "user" { continue }
+        for part in message.parts {
+            if part.type != "text" { continue }
+            let text = part.text ?? ""
+            if entered_text(text, id) { return true }
+        }
+    }
+    false
+}
+
+// OPC-10: no socket or refused connect is closed; a responding session is open.
+pub fn opencode_alive(state_dir: str, session: str) -> Alive needs { std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Clock } {
+    if !opencode_valid(session) { return .Unknown }
+    let (id, socket) = opencode_socket(state_dir, session)
+    let path_exists = try { let _ = std.sys.Fs.stat(socket)?; true } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound | std.sys.IoKind.NotDir, .. } => false,
+        e => return .Unknown,
+    }
+    if !path_exists { return .Closed }
+    let (result, connect_failure) = unix_http(socket, "GET", id, "")
+    let .Some(reply) = result else {
+        return match connect_failure {
+            .Some(.Missing) | .Some(.Refused) => .Closed,
+            _ => .Unknown,
+        }
+    }
+    if reply.status == 200 { .Open } else if reply.status == 404 { .Closed } else { .Unknown }
+}

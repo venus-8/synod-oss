@@ -1,0 +1,575 @@
+// HTTP-3 to HTTP-20: request dispatch, checks in their order, and the task that serves long polls.
+namespace synod_gate
+
+@derive(std.Json)
+priv struct GateError { error: str, message: str }
+
+@derive(std.Json)
+priv struct GateHealth { ok: bool, version: str }
+
+// HTTP-26: the 503 of /healthz is the error form with the release added.
+@derive(std.Json)
+priv struct GateDown { error: str, message: str, version: str }
+
+priv const UNAVAILABLE_TEXT: str = "The mail store is unavailable; retry shortly."
+
+@derive(std.Json)
+priv struct GateRoles { roles: Vec<RoleSummary> }
+
+@derive(std.Json)
+priv struct GateJoins { joins: Vec<JoinRecord> }
+
+@derive(std.Json)
+priv struct RegisterInput {
+    ttl_s: Option<std.json.Value>,
+    session: str,
+    harness: str,
+    host: Option<std.json.Value>,
+    folder: Option<std.json.Value>,
+}
+
+@derive(std.Json)
+priv struct LeaveInput { session: str }
+
+@derive(std.Json)
+priv struct RegisterReply { role: str, session: str, ttl_s: std.json.Value, expires_at: str }
+
+@derive(std.Json)
+priv struct LeaveReply { role: str, held: bool }
+
+@derive(std.Json)
+priv struct SendInput {
+    id: Option<str>,
+    to: Option<str>,
+    text: str,
+    reply_to: Option<str>,
+    answer_within_s: Option<std.json.Value>,
+}
+
+@derive(std.Json)
+priv struct SendReply { id: str, state: str, recipient: str }
+
+@derive(std.Json)
+priv struct StatusReply {
+    id: str,
+    from: str,
+    to: str,
+    reply_to: Option<str>,
+    depth: u64,
+    state: str,
+    times: Map<str, str>,
+    deliveries: u64,
+}
+
+@derive(std.Json)
+priv struct ReadReply { id: str, state: str }
+
+@derive(std.Json)
+priv struct PollReply { messages: Vec<PollMessage> }
+
+priv fn error_reply(status: u16, code: str, message: str) -> http.Response {
+    http.Response.json(status, GateError { error: code.clone(), message: message.clone() })
+}
+
+priv fn bad_request(message: str) -> http.Response { error_reply(400u16, "bad_request", message) }
+
+priv fn not_found(message: str) -> http.Response { error_reply(404u16, "not_found", message) }
+
+priv fn unavailable_reply() -> http.Response {
+    error_reply(503u16, "unavailable", UNAVAILABLE_TEXT)
+}
+
+priv fn health_down_reply() -> http.Response {
+    http.Response.json(503u16, GateDown { error: "unavailable", message: UNAVAILABLE_TEXT.clone(), version: VERSION.clone() })
+}
+
+priv fn unregistered_reply() -> http.Response {
+    error_reply(409u16, "unregistered", "This name has no entry; register it again.")
+}
+
+priv fn replaced_reply() -> http.Response {
+    error_reply(409u16, "replaced", "Another session holds this name.")
+}
+
+priv fn name_reply() -> http.Response {
+    bad_request("X-Synod-Name must be 1 to 40 of a-z, 0-9 and -, and not hub.")
+}
+
+// HTTP-16: a non-empty string is kept, cut to 200 characters; anything else is no note.
+priv fn clean_note(value: Option<std.json.Value>) -> Option<str> {
+    let .Some(raw) = value else { return .None }
+    let .Some(text) = raw.as_str() else { return .None }
+    if text.is_empty() { return .None }
+    let kept: str = ""
+    let count: u64 = 0u64
+    for c in text.chars() {
+        if count == 200u64 { break }
+        kept.push_char(c)
+        count += 1u64
+    }
+    .Some(move kept)
+}
+
+priv fn at_ms(ms: u64) -> str {
+    let seconds: str = std.time.format_rfc3339(std.time.Timestamp { ns: ((ms / 1000u64) * 1_000_000_000u64).to_i64() })
+    let fraction: u64 = ms % 1000u64
+    let millis: str = ""
+    if fraction < 100u64 { millis.push("0") }
+    if fraction < 10u64 { millis.push("0") }
+    millis.push_u64(fraction)
+    let answer: str = seconds[0u64..seconds.len() - 1u64].clone()
+    answer.push(".")
+    answer.push(millis)
+    answer.push("Z")
+    answer
+}
+
+priv fn current_ms() -> u64 needs { std.sys.Clock } {
+    let ns: i64 = std.sys.Clock.wall().ns
+    if ns <= 0i64 { 0u64 } else { (ns / 1_000_000i64).to_u64() }
+}
+
+/// The `session` of a query: absent, or 1 to 200 characters after URL decoding (HTTP-10 #7).
+priv enum QuerySession { Absent, Given { session: str }, Invalid }
+
+priv fn query_session(query: str) -> QuerySession {
+    let value: str = std.url.query_param(query, "session") catch {
+        std.Malformed { .. } => return QuerySession.Invalid,
+        std.NotFound { .. } => return QuerySession.Absent,
+    }
+    if valid_session(value) { QuerySession.Given { session: value.clone() } } else { QuerySession.Invalid }
+}
+
+priv fn session_reply() -> http.Response { bad_request("session must be 1 to 200 characters.") }
+
+// MAIL-4: what a call that names a session is refused with, if it is.
+priv fn session_refusal(raw: u64, name: str, session: str) -> Option<http.Response>
+    needs { Nats, std.mem.Arena }
+{
+    let check: SessionCheck = try { check_registered_session(raw, name, session)? } catch {
+        std.Malformed { .. } => return .Some(unavailable_reply()),
+    }
+    match check {
+        SessionCheck.Registered => .None,
+        SessionCheck.Unregistered => .Some(unregistered_reply()),
+        SessionCheck.Replaced => .Some(replaced_reply()),
+        SessionCheck.Unavailable => .Some(unavailable_reply()),
+    }
+}
+
+priv fn path_id(req: http.Request) -> Option<str> {
+    let .Some(id) = req.param(0u64) else { return .None }
+    if valid_path_id(id) { .Some(id.clone()) } else { .None }
+}
+
+// HTTP-3: the largest request body; the HTTP library answers 413 above it, before the gate runs.
+priv const MAX_BODY: u64 = 131072u64
+
+// HTTP-28: a call that needs no body takes one and never looks at it. BodyPlan.Discard would not
+// do: it caps the body at 0, so a `{}` got the library's empty 413.
+priv fn unread_body() -> http.BodyPlan { http.BodyPlan.Buffer { max_bytes: .Some(MAX_BODY) } }
+
+// HTTP-24: method and route pattern, never the path or the query as they were sent.
+priv fn call_of(req: http.Request) -> str {
+    let method: str = match req.head.method {
+        http.Method.Get => "GET",
+        http.Method.Post => "POST",
+        http.Method.Put => "PUT",
+        http.Method.Delete => "DELETE",
+        http.Method.Head => "HEAD",
+        _ => "OTHER",
+    }
+    let known: bool = req.route_id != http.NO_ROUTE && req.match_status == 200u16 && !(req.head.method is http.Method.Head)
+    let pattern: str = if !known { "unknown" } else {
+        match req.route_id {
+            0u32 => "/healthz",
+            1u32 => "/v1/roles",
+            2u32 => "/v1/joins",
+            3u32 | 4u32 => "/v1/register",
+            5u32 | 8u32 => "/v1/messages",
+            6u32 => "/v1/messages/{id}",
+            7u32 => "/v1/messages/{id}/read",
+            _ => "unknown",
+        }
+    }
+    "$method $pattern"
+}
+
+// The message a call is about: the one its path names, or the one a send was refused over.
+priv fn about_of(req: http.Request, sent: Option<str>) -> Option<str> {
+    if req.match_status == 200u16 && (req.route_id == 6u32 || req.route_id == 7u32) { return path_id(req) }
+    sent.clone()
+}
+
+// HTTP-24: every refusal the gate answers passes here once, as the finished reply.
+priv fn log_outcome(outcome: http.Outcome, call: str, name: str, id: Option<str>)
+    needs { std.sys.Clock, std.sys.Stdio }
+{
+    match outcome {
+        http.Outcome.Reply(res) => {
+            if res.status < 400u16 { return }
+            match res.body {
+                http.Body.Text(text) => {
+                    let refusal: GateError = std.json.decode<GateError>(text) catch { std.json.Bad { .. } => return }
+                    log_refusal(res.status, refusal.error, call, name, id)
+                },
+                _ => (),
+            }
+        },
+        _ => (),
+    }
+}
+
+// HTTP-3 to HTTP-10: the checks of a call in their order. `sent` takes the message id a send is refused over.
+priv fn gate_dispatch(raw: u64, state: GateState, token: str, mut req: http.Request, mut sent: Option<str>) -> http.Outcome
+    needs { Nats, std.mem.Arena, std.sys.Clock, std.sys.Host, std.sys.Random }
+{
+    // HEAD reaches a GET route; any other method is unknown.
+    let known: bool = req.route_id != http.NO_ROUTE && req.match_status == 200u16 && !(req.head.method is http.Method.Head)
+    if known && req.route_id == 0u32 {
+        if !store_usable(raw, state) { return http.Outcome.Reply(health_down_reply()) }
+        return http.Outcome.Reply(http.Response.json(200u16, GateHealth { ok: true, version: VERSION.clone() }))
+    }
+    if !token_equal(req.bearer() ?? "", token) {
+        return http.Outcome.Reply(error_reply(401u16, "unauthorized", "Send the configured bearer token."))
+    }
+    if !store_usable(raw, state) { return http.Outcome.Reply(unavailable_reply()) }
+    if known && (req.route_id == 1u32 || req.route_id == 2u32) { return gate_listing(raw, req.route_id == 1u32) }
+    let name: str = req.header("X-Synod-Name") ?? ""
+    if !valid_name(name) { return http.Outcome.Reply(name_reply()) }
+    if !known { return http.Outcome.Reply(not_found("No such gate call.")) }
+    match req.route_id {
+        3u32 => gate_register(raw, state, mut req, name),
+        4u32 => gate_leave(raw, state, mut req, name),
+        5u32 => gate_send(raw, state, mut req, name, mut sent),
+        6u32 => gate_status(raw, req),
+        7u32 => gate_read(raw, state, req, name),
+        _ => http.Outcome.Reply(not_found("No such gate call.")),
+    }
+}
+
+priv layer Gate(token: str, raw: u64, move state: GateState, move deferred: DeferredPolls): http.Exchange
+    needs { Nats, std.mem.Arena, std.sys.Clock, std.sys.Host, std.sys.Random }
+{
+    defer GateState.release(move state)
+    defer DeferredPolls.release(move deferred)
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(http.Method.Get, "/healthz", 0u32, unread_body())?
+        b.add_with_plan(http.Method.Get, "/v1/roles", 1u32, unread_body())?
+        b.add_with_plan(http.Method.Get, "/v1/joins", 2u32, unread_body())?
+        b.add_with_plan(http.Method.Post, "/v1/register", 3u32, http.BodyPlan.Buffer { max_bytes: .Some(MAX_BODY) })?
+        b.add_with_plan(http.Method.Delete, "/v1/register", 4u32, http.BodyPlan.Buffer { max_bytes: .Some(MAX_BODY) })?
+        b.add_with_plan(http.Method.Post, "/v1/messages", 5u32, http.BodyPlan.Buffer { max_bytes: .Some(MAX_BODY) })?
+        b.add_with_plan(http.Method.Get, "/v1/messages/{id}", 6u32, unread_body())?
+        b.add_with_plan(http.Method.Post, "/v1/messages/{id}/read", 7u32, unread_body())?
+        b.add_with_plan(http.Method.Get, "/v1/messages", 8u32, http.BodyPlan.Worker)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let _ = meta
+        let sent: Option<str> = .None
+        let outcome: http.Outcome = gate_dispatch(raw, state, token, mut req, mut sent)
+        log_outcome(outcome, call_of(req), req.header("X-Synod-Name") ?? "", about_of(req, sent))
+        outcome
+    }
+
+    // MAIL-23: once the gate has seen the client leave, its poll takes nothing more.
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        if meta.route_id != 8u32 { return }
+        let key: str = poll_key(meta.request_id)
+        acquire_key(state.locks, key)
+        defer { release_key(state.locks, key) }
+        let _ = DeferredPolls.cancel(deferred, meta.request_id)
+    }
+}
+
+priv fn gate_listing(raw: u64, roles: bool) -> http.Outcome
+    needs { Nats, std.mem.Arena, std.sys.Clock, std.sys.Stdio }
+{
+    if roles {
+        match try { list_roles(raw, current_ms())? } catch {
+            std.Malformed { .. } => return http.Outcome.Reply(unavailable_reply()),
+        } {
+            .Ok(found) => http.Outcome.Reply(http.Response.json(200u16, GateRoles { roles: found })),
+            .Err(_) => http.Outcome.Reply(unavailable_reply()),
+        }
+    } else {
+        match try { list_joins(raw)? } catch {
+            std.Malformed { .. } => return http.Outcome.Reply(unavailable_reply()),
+        } {
+            .Ok(found) => http.Outcome.Reply(http.Response.json(200u16, GateJoins { joins: found })),
+            .Err(_) => http.Outcome.Reply(unavailable_reply()),
+        }
+    }
+}
+
+priv fn gate_register(raw: u64, state: GateState, mut req: http.Request, name: str) -> http.Outcome
+    needs { Nats, std.mem.Arena, std.sys.Clock, std.sys.Host }
+{
+    let input: RegisterInput = try { req.json<RegisterInput>()? } catch {
+        http.Answered { .. } => return http.Outcome.Reply(bad_request("Body must be a JSON object with session and harness.")),
+    }
+    // HTTP-15: a number above 0 and at most 3600; absent or null means 90.
+    let ttl: f64 = match input.ttl_s {
+        .Some(value) if !value.is_null() => value.as_f64() ?? -1.0,
+        _ => 90.0,
+    }
+    if !(ttl > 0.0 && ttl <= 3600.0) {
+        return http.Outcome.Reply(bad_request("ttl_s must be a number above 0 and at most 3600."))
+    }
+    if !valid_session(input.session) || !valid_session(input.harness) {
+        return http.Outcome.Reply(bad_request("session and harness must each be 1 to 200 characters."))
+    }
+    let now: u64 = current_ms()
+    let expires: u64 = now + (ttl * 1000.0).to_u64()
+    let result: NameWrite = try { register_complete_store(
+        raw, state, name, input.session, input.harness, expires, at_ms(now),
+        clean_note(input.host), clean_note(input.folder),
+    )? } catch { std.Malformed { .. } => return http.Outcome.Reply(unavailable_reply()) }
+    match result {
+        NameWrite.Saved => {
+            let whole: u64 = ttl.to_u64()
+            let shown: std.json.Value = if whole.to_f64() == ttl { std.json.Value.from_u64(whole) } else { std.json.Value.from_f64(ttl) }
+            http.Outcome.Reply(http.Response.json(200u16, RegisterReply {
+                role: name.clone(), session: input.session.clone(), ttl_s: shown, expires_at: at_ms(expires),
+            }))
+        },
+        NameWrite.Replaced => http.Outcome.Reply(error_reply(409u16, "replaced", "A newer session holds this name.")),
+        _ => http.Outcome.Reply(unavailable_reply()),
+    }
+}
+
+priv fn gate_leave(raw: u64, state: GateState, mut req: http.Request, name: str) -> http.Outcome
+    needs { Nats, std.mem.Arena, std.sys.Clock, std.sys.Host }
+{
+    let input: LeaveInput = try { req.json<LeaveInput>()? } catch {
+        http.Answered { .. } => return http.Outcome.Reply(bad_request("Body must be a JSON object with session.")),
+    }
+    if !valid_session(input.session) { return http.Outcome.Reply(session_reply()) }
+    let result: NameWrite = try { leave_name_store_locked(raw, state, name, input.session)? }
+        catch { std.Malformed { .. } => return http.Outcome.Reply(unavailable_reply()) }
+    match result {
+        NameWrite.Left | NameWrite.NoEntry => http.Outcome.Reply(http.Response.json(200u16, LeaveReply { role: name.clone(), held: false })),
+        NameWrite.Replaced => http.Outcome.Reply(error_reply(409u16, "replaced", "A newer session holds this name.")),
+        _ => http.Outcome.Reply(unavailable_reply()),
+    }
+}
+
+// HTTP-19: the unknown name, then every name held now.
+priv fn held_names_text(raw: u64, now: u64) -> str
+    needs { Nats, std.mem.Arena, std.sys.Clock, std.sys.Stdio }
+{
+    let names: Vec<str> = []
+    let roles: Vec<RoleSummary> = match try { list_roles(raw, now)? } catch {
+        std.Malformed { .. } => return "none",
+    } {
+        .Ok(value) => value,
+        .Err(_) => return "none",
+    }
+    for role in roles.view_of() {
+        if role.held { names.push(role.role.clone()) }
+    }
+    if names.is_empty() { "none" } else { std.text.join(names, ", ") }
+}
+
+priv fn gate_send(raw: u64, state: GateState, mut req: http.Request, sender: str, mut sent: Option<str>) -> http.Outcome
+    needs { Nats, std.mem.Arena, std.sys.Clock, std.sys.Host, std.sys.Random }
+{
+    let query: str = std.text.from_utf8_slice(req.query()) catch {
+        std.Malformed { .. } => return http.Outcome.Reply(session_reply()),
+    }
+    if query_session(query) is QuerySession.Invalid { return http.Outcome.Reply(session_reply()) }
+    let input: SendInput = try { req.json<SendInput>()? } catch {
+        http.Answered { .. } => return http.Outcome.Reply(bad_request("Body must be a JSON object with text.")),
+    }
+    if input.id is .Some(value) { sent = .Some(value.clone()) }
+    // HTTP-17, in its order.
+    if input.reply_to is .Some(parent) && !valid_id(parent) {
+        return http.Outcome.Reply(bad_request("reply_to must be a message id."))
+    }
+    if input.to is .Some(recipient) && !valid_name(recipient) {
+        return http.Outcome.Reply(bad_request("to must be a lower-case name other than hub."))
+    }
+    if input.reply_to.is_none() && input.to.is_none() {
+        return http.Outcome.Reply(bad_request("to is required without reply_to."))
+    }
+    if input.text.is_empty() { return http.Outcome.Reply(bad_request("text must not be empty.")) }
+    for i in 0u64..input.text.len() {
+        if input.text.byte(i) == 0u8 { return http.Outcome.Reply(bad_request("text must not contain U+0000.")) }
+    }
+    if input.text.len() > 8192u64 {
+        return http.Outcome.Reply(error_reply(413u16, "too_large", "text exceeds 8192 UTF-8 bytes."))
+    }
+    let id: str = match input.id {
+        .Some(value) => {
+            if !valid_id(value) { return http.Outcome.Reply(bad_request("id must be a message id.")) }
+            value.clone()
+        }
+        .None => (try { std.Uuid.v4()? } catch {
+            std.os.Errno { .. } => return http.Outcome.Reply(unavailable_reply()),
+        }).text(),
+    }
+    if id.starts_with("notice-") { return http.Outcome.Reply(bad_request("id cannot start with notice-.")) }
+    let answer_within_ms: Option<u64> = .None
+    let answer_invalid: bool = false
+    if input.answer_within_s is .Some(value) && !value.is_null() {
+        let seconds: f64 = value.as_f64() ?? -1.0
+        if seconds > 0.0 && seconds <= 604800.0 { answer_within_ms = .Some((seconds * 1000.0).to_u64()) }
+        else { answer_invalid = true }
+    }
+    let now: u64 = current_ms()
+    let result: SendOutcome = try {
+        send_store(raw, state, sender, id, input.to, input.text, input.reply_to, answer_within_ms, answer_invalid, now, at_ms(now))?
+    } catch { std.Malformed { .. } => return http.Outcome.Reply(unavailable_reply()) }
+    match result {
+        SendOutcome.Sent { id: sent_id, first } => http.Outcome.Reply(http.Response.json(200u16, SendReply {
+            id: sent_id, state: first.state, recipient: first.recipient,
+        })),
+        SendOutcome.Failed { error: SendError.UnknownRole } => {
+            let recipient: str = input.to ?? "unknown"
+            let names: str = held_names_text(raw, now)
+            http.Outcome.Reply(error_reply(404u16, "unknown_role", "Unknown name $recipient. Names held now: $names."))
+        }
+        SendOutcome.Failed { error: SendError.BadAnswer } => http.Outcome.Reply(bad_request("answer_within_s must be a number above 0 and at most 604800.")),
+        SendOutcome.Failed { error: SendError.NotFound } => {
+            sent = input.reply_to.clone()
+            http.Outcome.Reply(not_found("No such message of yours."))
+        }
+        SendOutcome.Failed { error: SendError.Forbidden } => {
+            sent = input.reply_to.clone()
+            http.Outcome.Reply(error_reply(403u16, "forbidden", "Only the recipient can reply."))
+        }
+        SendOutcome.Failed { error: SendError.Notice } => {
+            sent = input.reply_to.clone()
+            http.Outcome.Reply(bad_request("Do not reply to a notice."))
+        }
+        SendOutcome.Failed { error: SendError.WrongRecipient } => {
+            sent = input.reply_to.clone()
+            let sender_of: str = reply_recipient(raw, input.reply_to)
+            http.Outcome.Reply(error_reply(400u16, "wrong_recipient", "A reply goes to $sender_of; leave to out or name it."))
+        }
+        SendOutcome.Failed { error: SendError.TooDeep } => {
+            sent = input.reply_to.clone()
+            http.Outcome.Reply(error_reply(400u16, "too_deep", "This thread passed 20 replies; stop replying."))
+        }
+        SendOutcome.Failed { error: SendError.IdTaken } => http.Outcome.Reply(error_reply(409u16, "id_taken", "That id belongs to another sender; send with another id or none.")),
+        SendOutcome.Failed { error: SendError.Unavailable } => http.Outcome.Reply(unavailable_reply()),
+    }
+}
+
+// The wrong_recipient message names the right one.
+priv fn reply_recipient(raw: u64, reply_to: Option<str>) -> str needs { Nats, std.mem.Arena } {
+    let .Some(parent) = reply_to else { return "the sender of the original" }
+    match try { get_record<MessageRecord>(raw, "state", parent)? } catch {
+        std.Malformed { .. } => return "the sender of the original",
+    } {
+        StoreRead.Found { value, .. } => value.from.clone(),
+        _ => "the sender of the original",
+    }
+}
+
+priv fn gate_status(raw: u64, req: http.Request) -> http.Outcome
+    needs { Nats, std.mem.Arena }
+{
+    let .Some(id) = path_id(req) else { return http.Outcome.Reply(not_found("No such gate call.")) }
+    let query: str = std.text.from_utf8_slice(req.query()) catch {
+        std.Malformed { .. } => return http.Outcome.Reply(session_reply()),
+    }
+    if query_session(query) is QuerySession.Invalid { return http.Outcome.Reply(session_reply()) }
+    match try { get_record<MessageRecord>(raw, "state", id)? } catch {
+        std.Malformed { .. } => return http.Outcome.Reply(unavailable_reply()),
+    } {
+        StoreRead.Found { value, .. } => http.Outcome.Reply(http.Response.json(200u16, StatusReply {
+            id: value.id, from: value.from, to: value.to, reply_to: value.reply_to,
+            depth: value.depth, state: value.state, times: value.times, deliveries: value.deliveries,
+        })),
+        // MAIL-44: a record that cannot be read is skipped.
+        StoreRead.Missing | StoreRead.BadRecord { .. } => http.Outcome.Reply(not_found("No such message.")),
+        StoreRead.Unavailable => http.Outcome.Reply(unavailable_reply()),
+    }
+}
+
+priv fn gate_read(raw: u64, state: GateState, req: http.Request, caller: str) -> http.Outcome
+    needs { Nats, std.mem.Arena, std.sys.Clock, std.sys.Stdio }
+{
+    let .Some(id) = path_id(req) else { return http.Outcome.Reply(not_found("No such gate call.")) }
+    let query: str = std.text.from_utf8_slice(req.query()) catch {
+        std.Malformed { .. } => return http.Outcome.Reply(session_reply()),
+    }
+    let session: QuerySession = query_session(query)
+    if session is QuerySession.Invalid { return http.Outcome.Reply(session_reply()) }
+    let name_lock: str = name_key(caller)
+    acquire_key(state.locks, name_lock)
+    defer { release_key(state.locks, name_lock) }
+    if session is QuerySession.Given { session: holder } {
+        if session_refusal(raw, caller, holder) is .Some(refusal) { return http.Outcome.Reply(refusal) }
+    }
+    let result: ReadOutcome = try { read_message_store(raw, state, caller, id, at_ms(current_ms()))? }
+        catch { std.Malformed { .. } => return http.Outcome.Reply(unavailable_reply()) }
+    match result {
+        ReadOutcome.Read { id: read_id, state: reached } => http.Outcome.Reply(http.Response.json(200u16, ReadReply { id: read_id, state: reached })),
+        ReadOutcome.NotFound => http.Outcome.Reply(not_found("No such message of yours.")),
+        ReadOutcome.Forbidden => http.Outcome.Reply(error_reply(403u16, "forbidden", "Only the recipient can read this message.")),
+        ReadOutcome.Unavailable => http.Outcome.Reply(unavailable_reply()),
+    }
+}
+
+// One look at a pending poll: the checks of HTTP-10 again (MAIL-22), then the box. .None keeps it waiting.
+priv fn poll_once(raw: u64, state: GateState, poll: DeferredPollMeta, polls: DeferredPolls) -> Option<http.Outcome>
+    needs { Nats, std.mem.Arena, std.sys.Clock, std.sys.Stdio }
+{
+    if !store_usable(raw, state) { return .Some(http.Outcome.Reply(unavailable_reply())) }
+    if !valid_name(poll.name) { return .Some(http.Outcome.Reply(name_reply())) }
+    let .Some(query) = poll.query else { return .Some(http.Outcome.Reply(bad_request("Query parameters must be UTF-8."))) }
+    let session: QuerySession = query_session(query)
+    if session is QuerySession.Invalid { return .Some(http.Outcome.Reply(session_reply())) }
+    let wait_bad: str = "wait must be a plain decimal from 0 to 55."
+    let wait_text: str = std.url.query_param(query, "wait") catch {
+        std.Malformed { .. } => return .Some(http.Outcome.Reply(bad_request(wait_bad))),
+        std.NotFound { .. } => "",
+    }
+    let .Some(wait_ms) = parse_wait_ms(wait_text) else { return .Some(http.Outcome.Reply(bad_request(wait_bad))) }
+    // MAIL-4: no other session takes the name while this one takes mail.
+    let name_lock: str = name_key(poll.name)
+    acquire_key(state.locks, name_lock)
+    defer { release_key(state.locks, name_lock) }
+    if session is QuerySession.Given { session: holder } {
+        if session_refusal(raw, poll.name, holder) is .Some(refusal) { return .Some(http.Outcome.Reply(refusal)) }
+    }
+    let box_lock: str = box_key(poll.name)
+    acquire_key(state.locks, box_lock)
+    defer { release_key(state.locks, box_lock) }
+    let drained: bool = try { drain_box(raw, state, poll.name)? } catch { std.Malformed { .. } => false }
+    if !drained { return .Some(http.Outcome.Reply(unavailable_reply())) }
+    // MAIL-23: a departed client marks nothing delivered.
+    if !DeferredPolls.is_pending(polls, poll.request_id) { return .None }
+    let taken: Option<Vec<PollMessage>> = try { take_unread(raw, state, poll.name, at_ms(current_ms()))? }
+        catch { std.Malformed { .. } => .None }
+    let .Some(messages) = taken else { return .Some(http.Outcome.Reply(unavailable_reply())) }
+    if messages.is_empty() && current_ms() < poll.since_ms + wait_ms { return .None }
+    .Some(http.Outcome.Reply(http.Response.json(200u16, PollReply { messages })))
+}
+
+/// Serves every waiting poll until the process stop flag is set (HTTP-4: the reactor never waits).
+pub fn run_deferred_polls(raw: u64, move polls: DeferredPolls, move state: GateState,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>)
+    needs { Nats, std.mem.Arena, std.sys.Clock, std.sys.Stdio }
+{
+    defer DeferredPolls.release(move polls)
+    defer GateState.release(move state)
+    while !stop_requested(stop) {
+        for poll in DeferredPolls.pending(polls).view_of() {
+            if stop_requested(stop) { break }
+            let request_id: u64 = poll.request_id
+            let key: str = poll_key(request_id)
+            acquire_key(state.locks, key)
+            defer { release_key(state.locks, key) }
+            if !DeferredPolls.is_pending(polls, request_id) { continue }
+            if poll_once(raw, state, poll, polls) is .Some(outcome) {
+                log_outcome(outcome, "GET /v1/messages", poll.name, .None)
+                let _ = DeferredPolls.complete(polls, request_id, move outcome)
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(20i64))
+    }
+}

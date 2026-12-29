@@ -1,0 +1,647 @@
+namespace hub
+
+const USAGE: str = "usage: hub join [<word>] | leave | roles [--all] | joins [<text>] | send <name> <text> [--answer-within <s>] | reply <message id> <text> | status <message id> | install [--url <url>] | uninstall | --version\n\"-\" as <text> reads it from standard input.\n${NAMING}"
+
+@derive(std.Json)
+struct RolesBody { roles: Vec<RoleRow> }
+
+@derive(std.Json)
+struct RoleRow {
+    role: str,
+    held: bool,
+    harness: Option<str> = .None,
+    last_seen: Option<str> = .None,
+}
+
+@derive(std.Json)
+struct JoinsBody { joins: Vec<JoinRow> }
+
+@derive(std.Json)
+struct JoinRow {
+    first_seen: str,
+    name: str,
+    harness: str,
+    host: Option<str> = .None,
+    folder: Option<str> = .None,
+    session: str,
+}
+
+@derive(std.Json)
+struct SendBody {
+    id: str,
+    to: str,
+    text: str,
+}
+
+@derive(std.Json)
+struct TimedSendBody { id: str, to: str, text: str, answer_within_s: f64 }
+
+@derive(std.Json)
+struct ReplyBody { id: str, reply_to: str, text: str }
+
+@derive(std.Json)
+struct SentBody { id: str, state: str, recipient: str }
+
+@derive(std.Json)
+struct MessageStatus { to: Option<str> = .None }
+
+@derive(std.Json)
+struct HookInput {
+    session_id: str,
+    hook_event_name: str,
+    agent_id: Option<str> = .None,
+}
+
+@derive(std.Json)
+struct CodexHookInput {
+    session_id: str,
+    hook_event_name: str,
+    cwd: Option<str> = .None,
+    transcript_path: Option<str> = .None,
+}
+
+struct Session { harness: str, id: str }
+
+struct Detection { session: Option<Session>, external_name: Option<str> }
+
+priv fn holder_id(session: str, nonce: str) -> str {
+    "${session}.${nonce[0..8]}"
+}
+
+test "LSN-7 holder suffix is eight lower-case hex characters" {
+    assert holder_id("session_Abc", "89abcdef-0123-4567-89ab-cdef01234567") == "session_Abc.89abcdef"
+}
+
+test "CLI-23 reply JSON leaves the recipient to the gate" {
+    assert std.json.encode(ReplyBody { id: "new", reply_to: "parent", text: "answer" }) == "{\"id\":\"new\",\"reply_to\":\"parent\",\"text\":\"answer\"}"
+}
+
+test "CLI-20 and CLI-24 reject empty text and keep status JSON on one line" {
+    assert compact_json("{\n  \"text\": \"a b\\nc\",\n  \"n\": 1\n}") == "{\"text\":\"a b\\nc\",\"n\":1}"
+    provide { std.sys.Host } { assert read_text_arg("") == .Err(USAGE) }
+}
+
+priv fn detect(s: Settings) -> Result<Detection, str> needs { std.sys.Process, std.sys.Env } {
+    if !s.external_adapter.is_empty() {
+        let name = match external_adapter_name(s.clone()) { .Ok(value) => value, .Err(message) => return .Err(message) }
+        if external_detect(s.clone()) is .Some(id) {
+            return .Ok(Detection { session: Option<Session>.Some(Session { harness: name.clone(), id }), external_name: Option<str>.Some(name) })
+        }
+        if codex_detect() is .Some(id) { return .Ok(Detection { session: Option<Session>.Some(Session { harness: "codex", id }), external_name: Option<str>.Some(name) }) }
+        if claude_detect() is .Some(id) { return .Ok(Detection { session: Option<Session>.Some(Session { harness: "claude", id }), external_name: Option<str>.Some(name) }) }
+        if opencode_detect() is .Some(id) { return .Ok(Detection { session: Option<Session>.Some(Session { harness: "opencode", id }), external_name: Option<str>.Some(name) }) }
+        return .Ok(Detection { session: Option<Session>.None, external_name: Option<str>.Some(name) })
+    }
+    if codex_detect() is .Some(id) { return .Ok(Detection { session: Option<Session>.Some(Session { harness: "codex", id }), external_name: Option<str>.None }) }
+    if claude_detect() is .Some(id) { return .Ok(Detection { session: Option<Session>.Some(Session { harness: "claude", id }), external_name: Option<str>.None }) }
+    if opencode_detect() is .Some(id) { return .Ok(Detection { session: Option<Session>.Some(Session { harness: "opencode", id }), external_name: Option<str>.None }) }
+    .Ok(Detection { session: Option<Session>.None, external_name: Option<str>.None })
+}
+
+priv fn current_role(s: Settings, session: Option<Session>) -> Option<str> needs { std.sys.Fs } {
+    let .Some(session) = session else { return if s.role.is_empty() { .None } else { .Some(s.role.clone()) } }
+    let file = state_file(s, session.harness, session.id)
+    match read_state(file, session.harness, session.id) {
+        .Some(held) => .Some(held.role),
+        .None => if s.role.is_empty() { .None } else { .Some(s.role.clone()) },
+    }
+}
+
+priv fn shell_quote(value: str) -> str {
+    let out: str = "'"
+    for c in value.chars() {
+        if c == '\'' { out.push("'\\''") } else { out.push_char(c) }
+    }
+    out.push("'")
+    out
+}
+
+// CLI-12/13: a session's printed command survives a clean shell and cwd.
+pub fn hub_command() -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.FsSys } fails { std.sys.IoError } {
+    let executable = std.sys.Process.self_path()?
+    let s = settings()?
+    let out: str = ""
+    for key in ["HUB_URL", "HUB_TOKEN_FILE", "HUB_STATE_DIR", "HUB_ADAPTER"] {
+        if nonempty(key).is_some() {
+            let value = if key == "HUB_URL" { s.url.clone() }
+                else if key == "HUB_TOKEN_FILE" { s.token_file.clone() }
+                else if key == "HUB_STATE_DIR" { s.state_dir.clone() }
+                else { s.external_adapter.clone() }
+            out.push("$key=${shell_quote(value)} ")
+        }
+    }
+    out.push(shell_quote(executable))
+    out
+}
+
+priv fn output_text(value: Option<str>) -> str {
+    match value { .Some(text) => text.clone(), .None => "-" }
+}
+
+priv fn flat(value: Option<str>) -> str {
+    let raw = match value { .Some(text) if !text.is_empty() => text, _ => return "-" }
+    let out: str = ""
+    for c in raw.chars() {
+        if c < 32u32 || (c >= 127u32 && c <= 159u32) { out.push(" ") } else { out.push_char(c) }
+    }
+    out
+}
+
+priv fn read_text_arg(value: str) -> Result<str, str> needs { std.sys.Stdio } {
+    if value != "-" { return if value.is_empty() { .Err(USAGE) } else { .Ok(value.clone()) } }
+    let bytes = try { std.sys.Stdio.read_all_bytes(1024u64 * 1024u64)? } catch { _ => return .Err("could not read standard input") }
+    let text = try { bytes.to_str()? } catch { std.Malformed { .. } => return .Err("standard input is not UTF-8") }
+    let out: str = text.clone()
+    if out.ends_with("\n") { out = out[0..out.len() - 1].clone() }
+    if out.is_empty() { .Err(USAGE) } else { .Ok(out) }
+}
+
+priv fn compact_json(raw: str) -> str {
+    let out: str = ""
+    let quoted: bool = false
+    let escaped: bool = false
+    for c in raw.chars() {
+        if quoted {
+            out.push_char(c)
+            if escaped { escaped = false }
+            else if c == '\\' { escaped = true }
+            else if c == '"' { quoted = false }
+        } else if c == '"' {
+            quoted = true
+            out.push_char(c)
+        } else if c != ' ' && c != '\n' && c != '\r' && c != '\t' {
+            out.push_char(c)
+        }
+    }
+    out
+}
+
+priv fn role_for(s: Settings, session: Option<Session>) -> Result<str, str> needs { std.sys.Fs } {
+    match current_role(s, session) {
+        .Some(role) => .Ok(role),
+        .None => .Err("this session holds no name; run: hub join [<word>]\n${NAMING}"),
+    }
+}
+
+priv fn short_host() -> str needs { std.sys.Env } fails { std.sys.IoError } {
+    let raw = std.sys.Env.hostname()?
+    let end: u64 = raw.len()
+    for i in 0..raw.len() { if raw.byte(i) == '.' { end = i; break } }
+    raw[0..end].clone()
+}
+
+priv fn base_name(path: str) -> str {
+    let start: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '/' { start = i + 1u64 } }
+    path[start..].clone()
+}
+
+priv fn last_folder() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    base_name(std.sys.Fs.resolve(".")?)
+}
+
+priv fn starts_listener(s: Settings, file: str, holder: str) -> Result<i64, str>
+    needs { std.sys.Process, std.sys.Env } {
+    let executable = match try std.sys.Process.self_path() { .Ok(value) => value, .Err(_) => return .Err("could not find hub executable") }
+    let cmd = std.sys.command(executable)
+    std.sys.arg(mut cmd, "listen")
+    std.sys.arg(mut cmd, file.clone())
+    std.sys.arg(mut cmd, holder.clone())
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.stdout = .Null
+    options.stderr = .Null
+    options.detached = true
+    let child = match try std.sys.spawn_io(cmd, options) { .Ok(value) => value, .Err(_) => return .Err("could not start listener") }
+    let pid = child.pid().to_i64()
+    match child.detach() {
+        .Ok(_) => .Ok(pid),
+        .Err(std.sys.IoDetachError { child, error: _ }) => { std.sys.IoChild.abort(move child); .Err("could not detach listener") },
+    }
+}
+
+priv fn revive(s: Settings, harness: str, session: str) -> Result<(), str>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno } {
+    let file = state_file(s, harness, session)
+    // LSN-24: serialize stale-listener checks and state replacement across concurrent commands.
+    private_lock_sentinel(file.clone())?
+    let lock = std.sys.Fs.lock_path(file.clone())?
+    defer { std.sys.Fs.Lock.release(move lock) }
+    let held = match read_state(file.clone(), harness.clone(), session.clone()) { .Some(value) => value, .None => return .Ok(()) }
+    if held.pid is .None {
+        let age = std.sys.Clock.wall().ns - held.created_at_ns
+        if held.created_at_ns > 0i64 && age >= 0i64 && age < 15_000_000_000i64 { return .Ok(()) }
+    }
+    if held.pid is .Some(pid) {
+        if runs(pid) && command_line(pid).contains(held.holder) { return .Ok(()) }
+    }
+    if !still_mine(file.clone(), held.clone(), held.holder.clone()) { return .Ok(()) }
+    let next = match starts_listener(s.clone(), file.clone(), held.holder.clone()) { .Ok(value) => value, .Err(message) => return .Err(message) }
+    let holder = held.holder.clone()
+    write_state(s.clone(), file, Held { harness: held.harness, session: held.session, role: held.role, holder: held.holder, pid: Option<i64>.Some(next), host: held.host, folder: held.folder, created_at_ns: held.created_at_ns })?
+    // Keep the revive lock until the child is visible; otherwise a second command can mistake
+    // the just-spawned pid for a dead listener and launch another one.
+    let deadline = std.sys.Clock.now() + 2_000_000_000u64
+    loop {
+        if runs(next) && command_line(next).contains(holder) { break }
+        if std.sys.Clock.now() >= deadline { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    .Ok(())
+}
+
+priv fn join_session(s: Settings, session: Session, word: Option<str>, from: Option<str>, timeout_ms: u64) -> Result<str, str>
+    needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock, std.os.Libc }
+    fails { std.os.Errno, std.sys.IoError } {
+    let adapter_name = if s.external_adapter.is_empty() { "" } else {
+        match external_adapter_name(s.clone()) { .Ok(value) => value, .Err(message) => return .Err(message) }
+    }
+    let external = !adapter_name.is_empty() && session.harness == adapter_name
+    let name = if external { adapter_name } else { session.harness.clone() }
+    let ready = if external { external_ready(s.clone(), session.id.clone()) }
+        else if name == "claude" { claude_ready(s.state_dir.clone(), session.id.clone(), s.root.clone()) }
+        else { Option<str>.None }
+    if ready is .Some(message) && !message.is_empty() { return .Err(message) }
+    if word is .Some(raw) {
+        match validate_name_word(raw.clone()) { .Err(message) => return .Err(message), .Ok(_) => () }
+    }
+    let host = short_host()?
+    // CDX-9: a Codex hook runs in the daemon's folder, so it names the session's own.
+    let folder: str = match from { .Some(value) => value.clone(), .None => last_folder()? }
+    let chosen = session_name(name.clone(), session.id.clone(), word, host.clone(), folder.clone())
+    if chosen.is_empty() || chosen.len() > 40u64 || chosen == "hub" { return .Err("a name is a-z, 0-9 or hyphen, 1 to 40 characters, and not hub") }
+    for i in 0..chosen.len() {
+        let c = chosen.byte(i)
+        if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') { return .Err("a name is a-z, 0-9 or hyphen, 1 to 40 characters, and not hub") }
+    }
+    match require_token(s.clone()) { .Err(message) => return .Err(message), .Ok(_) => () }
+    let file = state_file(s.clone(), name.clone(), session.id.clone())
+    private_lock_sentinel(file.clone())?
+    let state_lock = std.sys.Fs.lock_path(file.clone())?
+    defer { std.sys.Fs.Lock.release(move state_lock) }
+    let before = read_state(file.clone(), name.clone(), session.id.clone())
+    if before is .Some(held) {
+        if held.role == chosen && held.pid is .Some(pid) {
+            if runs(pid) && command_line(pid).contains(held.holder) { return .Ok("already joined as ${chosen}: ${MEANING}\n${NAMING}") }
+        }
+    }
+    let nonce = std.Uuid.v4()?.text()
+    let holder = holder_id(session.id.clone(), nonce)
+    let held = Held { harness: name.clone(), session: session.id.clone(), role: chosen.clone(), holder: holder.clone(), host: host.clone(), folder: folder.clone(), created_at_ns: std.sys.Clock.wall().ns }
+    write_state(s.clone(), file.clone(), held.clone())?
+    if before.clone() is .Some(old) {
+        let _ = call(s.clone(), Option<str>.Some(old.role), .Delete, "/v1/register", Option<str>.Some(std.json.encode(RegisterBody { session: old.holder, harness: old.harness, host: old.host, folder: old.folder })), timeout_ms)
+    }
+    let payload = std.json.encode(RegisterBody { session: holder.clone(), harness: name.clone(), host: host.clone(), folder: folder.clone() })
+    let reply = call(s.clone(), Option<str>.Some(chosen.clone()), .Post, "/v1/register", Option<str>.Some(payload), timeout_ms)
+    if reply.status >= 400u16 && reply.status < 500u16 { remove_state(file); return .Err(gate_error(reply)) }
+    let pid = match starts_listener(s.clone(), file.clone(), holder.clone()) { .Ok(value) => value, .Err(message) => return .Err(message) }
+    write_state(s.clone(), file, Held { harness: held.harness, session: held.session, role: held.role, holder: held.holder, pid: Option<i64>.Some(pid), host: held.host, folder: held.folder, created_at_ns: held.created_at_ns })?
+    let later = if reply.status == 200u16 { "" } else { " (the hub does not answer yet; the listener keeps trying)" }
+    .Ok("joined as ${chosen}: ${MEANING}${later}\n${NAMING}")
+}
+
+priv fn leave_session(s: Settings, session: Option<Session>) -> Result<str, str> needs { http.Client, std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let .Some(found) = session else { return .Ok("this session holds no name") }
+    let file = state_file(s.clone(), found.harness.clone(), found.id.clone())
+    private_lock_sentinel(file.clone())?
+    let state_lock = std.sys.Fs.lock_path(file.clone())?
+    defer { std.sys.Fs.Lock.release(move state_lock) }
+    let .Some(held) = read_state(file.clone(), found.harness, found.id) else { return .Ok("this session holds no name") }
+    remove_state(file)
+    let _ = call(s, Option<str>.Some(held.role.clone()), .Delete, "/v1/register", Option<str>.Some(std.json.encode(RegisterBody { session: held.holder, harness: held.harness, host: held.host, folder: held.folder })), 10_000u64)
+    .Ok("left ${held.role}")
+}
+
+priv fn uuid_session(value: str) -> bool {
+    if value.len() != 36u64 { return false }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 {
+            if c != '-' { return false }
+        } else if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { return false }
+    }
+    true
+}
+
+priv fn hook_input() -> Option<HookInput> needs { std.sys.Stdio } {
+    let bytes = try { std.sys.Stdio.read_all_bytes(1_048_576u64)? } catch { _ => return .None }
+    let raw = try { bytes.to_str()? } catch { _ => return .None }
+    match try std.json.decode<HookInput>(raw) { .Ok(value) => .Some(value), .Err(_) => .None }
+}
+
+priv fn hook_parent(args: Vec<str>) -> Option<i64> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let actual = parent_pid()
+    let fallback = try { std.num.parse_i64(args.get_cloned(1) ?? "")? } catch { _ => 0i64 }
+    let pid = if actual > 0i64 { actual } else { fallback }
+    if pid <= 1i64 || !runs(pid) || !command_line(pid).contains("claude") { return .None }
+    if actual > 0i64 && fallback > 1i64 && actual != fallback { return .None }
+    .Some(pid)
+}
+
+priv fn hook_parent_alive(pid: i64) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    parent_pid() == pid && runs(pid) && command_line(pid).contains("claude")
+}
+
+priv fn claude_start_entry(s: Settings, args: Vec<str>) -> str
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Random, std.sys.Clock, std.os.Libc, http.Client }
+    fails { std.os.Errno, std.sys.IoError } {
+    if std.sys.Env.var("CLAUDE_CODE_ENTRYPOINT") != Option<str>.Some("cli") { return "" }
+    let .Some(pid) = hook_parent(args) else { return "" }
+    let .Some(input) = hook_input() else { return "" }
+    if (input.agent_id ?? "") != "" || !uuid_session(input.session_id.clone()) { return "" }
+    if require_token(s.clone()) is .Err(_) { return "" }
+    claude_sign(s.state_dir.clone(), input.session_id.clone(), pid)
+    let (role, later) = match hooked_join(s, "claude", input.session_id, Option<str>.None) {
+        .Ok(value) => value,
+        .Err(message) => return message,
+    }
+    if !hook_parent_alive(pid) { return "" }
+    joined_notice(role, later)
+}
+
+// A session-start hook's join: a session that holds a name keeps it, and its listener is revived.
+priv fn hooked_join(s: Settings, harness: str, id: str, from: Option<str>) -> Result<(str, str), str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Random, std.sys.Clock, std.os.Libc, http.Client } {
+    let session = Session { harness: harness.clone(), id: id.clone() }
+    let file = state_file(s.clone(), harness.clone(), id.clone())
+    if read_state(file.clone(), harness.clone(), id.clone()) is .Some(held) {
+        let revived: Result<(), str> = try { revive(s.clone(), harness.clone(), id.clone())?; Result<(), str>.Ok(()) } catch { _ => Result<(), str>.Err("listener revive failed") }
+        if revived is .Err(_) { return .Err("synod agent mail: not joined: listener revive failed") }
+        return .Ok((held.role.clone(), ""))
+    }
+    let hook_settings = Settings { url: s.url.clone(), token_file: s.token_file.clone(), state_dir: s.state_dir.clone(), role: s.role.clone(), external_adapter: "", root: s.root.clone(), codex_bin: s.codex_bin.clone(), codex_home: s.codex_home.clone(), claude_grace_ms: s.claude_grace_ms.clone(), claude_config_dir: s.claude_config_dir.clone() }
+    let join_result: Result<str, str> = try { join_session(hook_settings, session, Option<str>.None, from, 3_000u64)? } catch {
+        std.os.Errno { .. } => Result<str, str>.Err("hub did not answer"),
+        std.sys.IoError { .. } => Result<str, str>.Err("state file failed"),
+    }
+    let joined = match join_result { .Ok(value) => value, .Err(message) => return .Err("synod agent mail: not joined: ${message}") }
+    let role: str = match read_state(file, harness, id) { .Some(held) => held.role.clone(), .None => return .Err("synod agent mail: not joined: state file was not written") }
+    let later: str = if joined.contains("(the hub does not answer yet; the listener keeps trying)") { " (the hub does not answer yet; the listener keeps trying)" } else { "" }
+    .Ok((role, later))
+}
+
+priv fn joined_notice(role: str, later: str) -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.FsSys } {
+    let command = match try hub_command() { .Ok(value) => value, .Err(_) => return "synod agent mail: not joined: could not find hub executable" }
+    // CLD-8: keep the send template's <name> literal so the session can fill it in.
+    "synod agent mail: your name is ${role}. What it means: ${MEANING}.${later}\nWho is there: ${command} roles\nSend: ${command} send <name> '<text>' --answer-within 600    (the answer arrives here by itself, or a notice after 600 s)\nTake another name: ${command} join <word>\n${NAMING}"
+}
+
+// CDX-9/10: the id and the folder come from the hook's input alone; its environment and parent are
+// the shared daemon's, which may belong to another terminal.
+priv fn codex_start_entry(s: Settings) -> str
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Random, std.sys.Clock, std.os.Libc, http.Client } {
+    let bytes = try { std.sys.Stdio.read_all_bytes(1_048_576u64)? } catch { _ => return "" }
+    let raw = try { bytes.to_str()? } catch { _ => return "" }
+    let input = match try std.json.decode<CodexHookInput>(raw) { .Ok(value) => value, .Err(_) => return "" }
+    if input.hook_event_name != "SessionStart" || !codex_uuid7(input.session_id.clone()) { return "" }
+    if require_token(s.clone()) is .Err(_) { return "" }
+    if !codex_interactive(input.transcript_path ?? "") { return "" }
+    let folder = base_name(input.cwd ?? "")
+    match hooked_join(s, "codex", input.session_id, Option<str>.Some(folder)) {
+        .Ok((role, later)) => joined_notice(role, later),
+        .Err(message) => message,
+    }
+}
+
+priv fn claude_wait_entry(s: Settings, args: Vec<str>) -> i32
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc }
+    fails { std.os.Errno, std.sys.IoError } {
+    if std.sys.Env.var("CLAUDE_CODE_ENTRYPOINT") != Option<str>.Some("cli") { return 0i32 }
+    let .Some(pid) = hook_parent(args) else { return 0i32 }
+    let .Some(input) = hook_input() else { return 0i32 }
+    if (input.agent_id ?? "") != "" || !uuid_session(input.session_id.clone()) { return 0i32 }
+    claude_sign(s.state_dir.clone(), input.session_id.clone(), pid)
+    let file = state_file(s.clone(), "claude", input.session_id.clone())
+    if input.hook_event_name == "SessionStart" && require_token(s.clone()) is .Ok(_) {
+        let until = std.sys.Clock.now() + 15_000_000_000u64
+        loop {
+            if !hook_parent_alive(pid) { return 0i32 }
+            if read_state(file.clone(), "claude", input.session_id.clone()) is .Some(held) && held.pid is .Some(_) { break }
+            if std.sys.Clock.now() >= until { return 0i32 }
+            std.sys.Clock.sleep(std.time.millis(250))
+        }
+    } else if input.hook_event_name != "SessionStart" {
+        let _ = try { revive(s.clone(), "claude", input.session_id.clone())? } catch { _ => return 0i32 }
+    }
+    if read_state(file.clone(), "claude", input.session_id.clone()) is .None { return 0i32 }
+    claude_wait(s.state_dir.clone(), input.session_id, pid, file)
+}
+
+priv fn expect_ok(reply: Reply) -> Result<str, str> {
+    if reply.status == 200u16 { .Ok(reply.body.clone()) } else { .Err(gate_error(reply)) }
+}
+
+priv fn run_roles(s: Settings, all: bool) -> Result<str, str> needs { http.Client, std.sys.Fs } {
+    let reply = call(s, .None, .Get, "/v1/roles", .None, 10_000u64)
+    let body = match expect_ok(reply) { .Ok(text) => text, .Err(message) => return .Err(message) }
+    let values = match try std.json.decode<RolesBody>(body) { .Ok(v) => v, .Err(_) => return .Err(gate_error(reply)) }
+    let lines: Vec<str> = []
+    for row in values.roles {
+        if !all && !row.held { continue }
+        let line = if row.held {
+            "${row.role}\theld (${output_text(row.harness)})"
+        } else {
+            "${row.role}\tabsent"
+        }
+        let last = match row.last_seen { .Some(value) if row.held && !value.is_empty() => "\tlast seen $value", _ => "" }
+        lines.push("${line}${last}")
+    }
+    lines.sort()
+    if lines.is_empty() { return .Ok("no names") }
+    .Ok(std.text.join(lines, "\n"))
+}
+
+priv fn run_joins(s: Settings, filter: str) -> Result<str, str> needs { http.Client, std.sys.Fs } {
+    let reply = call(s, .None, .Get, "/v1/joins", .None, 10_000u64)
+    let body = match expect_ok(reply) { .Ok(text) => text, .Err(message) => return .Err(message) }
+    let values = match try std.json.decode<JoinsBody>(body) { .Ok(v) => v, .Err(_) => return .Err(gate_error(reply)) }
+    let lines: Vec<str> = []
+    for row in values.joins {
+        let line: Vec<str> = []
+        line.push(flat(.Some(row.first_seen.clone())))
+        line.push(flat(.Some(row.name.clone())))
+        line.push(flat(.Some(row.harness.clone())))
+        line.push(flat(row.host))
+        line.push(flat(row.folder))
+        line.push(flat(.Some(row.session.clone())))
+        let joined = std.text.join(line, "\t")
+        if filter.is_empty() || joined.contains(filter) { lines.push(joined) }
+    }
+    lines.sort()
+    if lines.is_empty() { return .Ok("no joins") }
+    .Ok(std.text.join(lines, "\n"))
+}
+
+priv fn fate(to: str, recipient: str) -> str {
+    if recipient == "absent" { "kept until ${to} is back" } else { "recipient ${recipient}" }
+}
+
+priv fn post(s: Settings, from: str, json: str) -> Result<SentBody, str>
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { std.os.Errno } {
+    let reply = call(s, .Some(from.clone()), .Post, "/v1/messages", .Some(json.clone()), 10_000u64)
+    let n: u64 = 0
+    while n < 4u64 && (reply.status == 0u16 || reply.status >= 500u16) {
+        if n >= 3u64 { break }
+        std.sys.Clock.sleep(std.time.seconds(1))
+        reply = call(s, .Some(from.clone()), .Post, "/v1/messages", .Some(json.clone()), 10_000u64)
+        n += 1
+    }
+    let text = match expect_ok(reply) { .Ok(value) => value, .Err(message) => return .Err(message) }
+    match try std.json.decode<SentBody>(text) {
+        .Ok(value) => .Ok(value),
+        .Err(_) => .Err(gate_error(reply)),
+    }
+}
+
+priv fn run(args: Vec<str>, s: Settings) -> Result<str, str>
+    needs { http.Client, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc }
+    fails { std.os.Errno, std.sys.IoError } {
+    // CLI-14..27: keep usage, session revival and result formatting in this one dispatcher.
+    let command = args.get_cloned(0) ?? ""
+    let count = args.len()
+    let detected = match detect(s.clone()) { .Ok(value) => value, .Err(message) => return .Err(message) }
+    let session = detected.session
+    if command == "join" && count <= 2u64 {
+        if session is .Some(found) {
+            let word = if count == 2u64 { Option<str>.Some(args.get_cloned(1) ?? "") } else { Option<str>.None }
+            return try { join_session(s, found, word, Option<str>.None, 10_000u64)? } catch { _ => .Err("hub: join failed") }
+        }
+        let names = if detected.external_name is .Some(name) { "${name}, codex, claude, opencode" } else { "codex, claude, opencode" }
+        return .Err("join runs inside a session of: ${names}")
+    }
+    if command == "leave" && count == 1u64 { return try { leave_session(s, session.clone())? } catch { _ => .Err("hub: leave failed") } }
+    if session is .Some(found) {
+        let revived: Result<(), str> = try { revive(s.clone(), found.harness.clone(), found.id.clone())?; Result<(), str>.Ok(()) } catch { _ => Result<(), str>.Err("hub: listener revive failed") }
+        match revived {
+            .Ok(_) => (), .Err(message) => return .Err(message),
+        }
+    }
+    if command == "roles" && (count == 1u64 || (count == 2u64 && args.get_cloned(1) == .Some("--all"))) {
+        return run_roles(s, count == 2u64)
+    }
+    if command == "joins" && count <= 2u64 {
+        return run_joins(s, if count == 2u64 { args.get_cloned(1) ?? "" } else { "" })
+    }
+    if command == "status" && count == 2u64 {
+        let role = match role_for(s, session.clone()) { .Ok(value) => value, .Err(message) => return .Err(message) }
+        let id = args.get_cloned(1) ?? ""
+        let encoded: str = ""
+        std.url.encode_component(mut encoded, id)
+        let reply = call(s, .Some(role), .Get, "/v1/messages/$encoded", .None, 10_000u64)
+        return match expect_ok(reply) { .Ok(value) => .Ok(compact_json(value)), .Err(message) => .Err(message) }
+    }
+    if command == "reply" && count == 3u64 {
+        let role = match role_for(s.clone(), session.clone()) { .Ok(value) => value, .Err(message) => return .Err(message) }
+        let parent = args.get_cloned(1) ?? ""
+        let text_arg = args.get_cloned(2) ?? ""
+        let text = match read_text_arg(text_arg) { .Ok(value) => value, .Err(message) => return .Err(message) }
+        let id = std.Uuid.v4()?.text()
+        let body = std.json.encode(ReplyBody { id: id.clone(), reply_to: parent.clone(), text })
+        let sent = match try post(s.clone(), role.clone(), body) {
+            .Ok(.Ok(value)) => value,
+            .Ok(.Err(message)) => return .Err(message),
+            .Err(_) => return .Err("hub: retry wait failed"),
+        }
+        let target = if sent.recipient == "absent" {
+            let encoded: str = ""
+            std.url.encode_component(mut encoded, sent.id.clone())
+            let info = call(s, Option<str>.Some(role), .Get, "/v1/messages/$encoded", .None, 10_000u64)
+            if info.status == 200u16 {
+                match try std.json.decode<MessageStatus>(info.body) { .Ok(answer) => answer.to ?? "the sender", .Err(_) => "the sender" }
+            } else { "the sender" }
+        } else { "the sender" }
+        return .Ok("replied to ${parent} with ${sent.id}, ${fate(target, sent.recipient)}")
+    }
+    if command == "send" && (count == 3u64 || (count == 5u64 && args.get_cloned(3) == .Some("--answer-within"))) {
+        let role = match role_for(s, session.clone()) { .Ok(value) => value, .Err(message) => return .Err(message) }
+        let to = args.get_cloned(1) ?? ""
+        let text_arg = args.get_cloned(2) ?? ""
+        let text = match read_text_arg(text_arg) { .Ok(value) => value, .Err(message) => return .Err(message) }
+        let within = if count == 5u64 {
+            let raw = args.get_cloned(4) ?? ""
+            match try std.num.parse_f64(raw) {
+                .Ok(value) if value > 0.0 && value.is_finite() => Option<f64>.Some(value),
+                _ => return .Err(USAGE),
+            }
+        } else { Option<f64>.None }
+        let id = std.Uuid.v4()?.text()
+        let body = match within {
+            .Some(seconds) => std.json.encode(TimedSendBody { id: id.clone(), to: to.clone(), text, answer_within_s: seconds }),
+            .None => std.json.encode(SendBody { id: id.clone(), to: to.clone(), text }),
+        }
+        let sent = match try post(s, role, body) {
+            .Ok(.Ok(value)) => value,
+            .Ok(.Err(message)) => return .Err(message),
+            .Err(_) => return .Err("hub: retry wait failed"),
+        }
+        return .Ok("${sent.id} ${sent.state}, ${fate(to, sent.recipient)}")
+    }
+    .Err(USAGE)
+}
+
+struct MainOutcome { result: Result<str, str>, code: u8, print: bool }
+
+pub fn main() -> u8 needs { std.sys.Host, std.sys.FsSys, std.os.Libc } {
+    // CLI-32: the version needs no settings and no gate.
+    if std.os.args() == ["--version"] {
+        let _ = try std.sys.Stdio.write_out("hub ${VERSION}\n")
+        return 0u8
+    }
+    let settings_result: Result<Settings, std.sys.IoError> = try { Result<Settings, std.sys.IoError>.Ok(settings()?) } catch { e => Result<Settings, std.sys.IoError>.Err(e) }
+    let s = match settings_result {
+        .Ok(value) => value,
+        .Err(_) => { std.sys.Stdio.eprintln("hub: cannot resolve settings path"); return 1u8 },
+    }
+    let config = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
+    let port = gate_port(s.url)
+    let args = std.os.args()
+    let outcome = provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        // CLI-28: wraps the resolver above; every HTTP call of the commands and the listener passes it.
+        PreferIpv6(port),
+        http.Client.Reactor(config),
+        // CLI-6: a redirect creates another independently timed hop; do not extend the call budget.
+        http.Client.Redirects(http.RedirectConfig { max_redirects: 0u32 }),
+    } {
+        if args.get_cloned(0) == .Some("claude-start") {
+            let out = try { claude_start_entry(s.clone(), args.clone())? } catch { _ => "" }
+            MainOutcome { result: Result<str, str>.Ok(out), code: 0u8, print: true }
+        } else if args.get_cloned(0) == .Some("codex-start") {
+            let out = codex_start_entry(s.clone())
+            MainOutcome { result: Result<str, str>.Ok(out), code: 0u8, print: true }
+        } else if args.get_cloned(0) == .Some("claude-wait") {
+            let code = try { claude_wait_entry(s.clone(), args.clone())? } catch { _ => 0i32 }
+            MainOutcome { result: Result<str, str>.Ok(""), code: code.to_u8(), print: false }
+        } else if args.get_cloned(0) == .Some("listen") && args.len() == 3u64 {
+            let file = args.get_cloned(1) ?? ""
+            let holder = args.get_cloned(2) ?? ""
+            let answer: Result<str, str> = try { let _ = listen(s, file, holder)?; Result<str, str>.Ok("") } catch { _ => Result<str, str>.Err("hub: listener failed") }
+            MainOutcome { result: answer, code: 0u8, print: false }
+        } else if args.get_cloned(0) == .Some("install") || args.get_cloned(0) == .Some("uninstall") {
+            let done: Result<SetupReport, str> = try { setup_command(s, args.clone())? } catch { _ => Result<SetupReport, str>.Err("hub: ${args.get_cloned(0) ?? ""} failed") }
+            match done {
+                .Ok(value) => MainOutcome { result: Result<str, str>.Ok(value.text.clone()), code: if value.failed { 1u8 } else { 0u8 }, print: true },
+                .Err(message) => MainOutcome { result: Result<str, str>.Err(message), code: 1u8, print: true },
+            }
+        } else {
+            let answer: Result<str, str> = try { run(args, s)? } catch { _ => Result<str, str>.Err("hub: command failed") }
+            MainOutcome { result: answer, code: 0u8, print: true }
+        }
+    }
+    match outcome.result {
+        .Ok(text) => {
+            if outcome.print && !text.is_empty() { let _ = try std.sys.Stdio.write_out("$text\n") }
+            outcome.code
+        }
+        .Err(message) => {
+            std.sys.Stdio.eprintln(message)
+            1u8
+        }
+    }
+}

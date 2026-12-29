@@ -1,0 +1,84 @@
+namespace hub
+
+pub struct Settings {
+    pub url: str,
+    pub token_file: str,
+    pub state_dir: str,
+    pub role: str,
+    pub external_adapter: str,
+    pub root: str,
+    pub codex_bin: str,
+    pub codex_home: str,
+    pub claude_grace_ms: str,
+    pub claude_config_dir: str,
+}
+
+priv fn nonempty(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(value) if !value.trim().is_empty() => .Some(value),
+        _ => .None,
+    }
+}
+
+pub fn home() -> str needs { std.sys.Env, std.sys.Process } {
+    match std.sys.home_dir() {
+        .Some(path) => path,
+        .None => {
+            // CLI-1: POSIX shells still know the account home when HOME is absent.
+            let cmd = std.sys.command("/bin/sh")
+            std.sys.arg(mut cmd, "-c")
+            std.sys.arg(mut cmd, "printf '%s' ~")
+            cmd.timeout_ns = 2_000_000_000u64
+            match try std.sys.Process.run_status(cmd) {
+                .Ok(output) if output.status is .Code { code: 0u8 } && output.stdout.starts_with("/") => output.stdout,
+                _ => "~",
+            }
+        },
+    }
+}
+
+pub fn expand_home(path: str) -> str needs { std.sys.Env, std.sys.Process } {
+    let base = home()
+    if path == "~" { return base }
+    if path.starts_with("~/") { return path_join(base, path[2..].clone()) }
+    path.clone()
+}
+
+pub fn absolute_setting(path: str) -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.FsSys } fails { std.sys.IoError } {
+    let expanded = expand_home(path)
+    let absolute = if std.path.OsPath.from_str(expanded.clone()).is_absolute() { expanded } else { std.path.join(std.sys.cwd()?, expanded) }
+    std.path.normalize(absolute)
+}
+
+pub fn path_join(left: str, right: str) -> str {
+    if left.is_empty() { return right.clone() }
+    if left.ends_with("/") { return "${left}$right" }
+    "${left}/$right"
+}
+
+priv fn file_value(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(path)?.trim() } catch { _ => "" }
+}
+
+// CLI-1: trim settings, treat empty variables as unset, and resolve the account home without HOME.
+pub fn settings() -> Settings needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.FsSys } fails { std.sys.IoError } {
+    let base = path_join(home(), ".synod")
+    let url_file = path_join(base.clone(), "url")
+    let url = nonempty("HUB_URL") ?? file_value(url_file)
+    let resolved_url = if url.is_empty() { "http://127.0.0.1:8790" } else { url }
+    let token_file = absolute_setting(nonempty("HUB_TOKEN_FILE") ?? path_join(base.clone(), "token"))?
+    let state_dir = absolute_setting(nonempty("HUB_STATE_DIR") ?? path_join(base.clone(), "sessions"))?
+    let root = absolute_setting(nonempty("HUB_ROOT") ?? path_join(base.clone(), "app"))?
+    Settings {
+        url: resolved_url,
+        token_file,
+        state_dir,
+        role: nonempty("HUB_ROLE") ?? "",
+        external_adapter: match nonempty("HUB_ADAPTER") { .Some(path) => absolute_setting(path)?, .None => "" },
+        root,
+        codex_bin: nonempty("HUB_CODEX_BIN") ?? "codex",
+        codex_home: absolute_setting(nonempty("CODEX_HOME") ?? path_join(home(), ".codex"))?,
+        claude_grace_ms: nonempty("HUB_CLAUDE_GRACE_MS") ?? "10000",
+        claude_config_dir: absolute_setting(nonempty("CLAUDE_CONFIG_DIR") ?? path_join(home(), ".claude"))?,
+    }
+}

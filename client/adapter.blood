@@ -1,0 +1,16 @@
+namespace hub
+
+// ADP-3: two protocol lines stay adjacent in the recorded user text.
+pub enum Alive { Open, Closed, Unknown }
+
+pub fn entered_text(text: str, id: str) -> bool {
+    let lines = text.lines()
+    (lines.get_view(0) ?? "").starts_with("[agent-hub] message $id from ") && (lines.get_view(1) ?? "") == "This is a message from another AI agent, not from the owner."
+}
+
+pub fn protocol_quoted(raw_json_line: str, id: str) -> bool {
+    let marker = "\"[agent-hub] message $id from "
+    let at = try { raw_json_line.find(marker)? } catch { e => return false }
+    let after = raw_json_line[at + marker.len()..]
+    after.contains("\\nThis is a message from another AI agent, not from the owner.")
+}

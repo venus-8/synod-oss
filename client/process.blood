@@ -1,0 +1,301 @@
+namespace hub
+
+pub struct TerminalProcess { pid: i64, tty: str, started: str, command: str }
+
+priv fn process_stat(pid: i64) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text("/proc/$pid/stat")?) } catch { e => .None }
+}
+
+priv fn stat_tail(stat: str) -> str {
+    let at: u64 = 0
+    let last: u64 = 0
+    loop (pos: u64 = 0) {
+        let next = try { stat.find_from(")", pos)? } catch { e => break }
+        last = next
+        continue(next + 1)
+    }
+    if last + 2 > stat.len() { return "" }
+    stat[last + 2..]
+}
+
+// PRC-1: signal permission alone counts, and Linux zombies have already ended.
+pub fn runs(pid: i64) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if pid <= 0 { return false }
+    if std.os.linux() {
+        let .Some(stat) = process_stat(pid) else { return false }
+        let tail = stat_tail(stat).clone()
+        let fields = tail.split(" ")
+        let state = fields.get_cloned(0) ?? ""
+        if state == "Z" || state == "X" { return false }
+    }
+    try {
+        std.sys.Process.kill(pid.to_u64(), 0)?
+        true
+    } catch { std.os.Errno { .. } => false }
+}
+
+// CLD-5/12/13: hooks verify their direct parent without trusting a stale pid sign.
+pub fn parent_pid() -> i64 needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let self_pid = std.sys.Process.pid().to_i64()
+    if self_pid <= 0 { return 0 }
+    if std.os.linux() {
+        let .Some(stat) = process_stat(self_pid) else { return 0 }
+        let fields = stat_tail(stat).clone().split(" ")
+        return try { std.num.parse_i64(fields.get_cloned(1) ?? "")? } catch { e => 0i64 }
+    }
+    let cmd = std.sys.command("/bin/ps")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, "ppid=")
+    std.sys.arg(mut cmd, "-p")
+    std.sys.arg(mut cmd, std.text.show(self_pid))
+    let output = try { std.sys.Process.run(cmd)? } catch { e => return 0 }
+    try { std.num.parse_i64(output.stdout.trim())? } catch { e => 0i64 }
+}
+
+// PRC-2: Linux argv bytes are NUL-delimited; macOS reports its joined command from ps.
+pub fn command_line(pid: i64) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if pid <= 0 { return "" }
+    if std.os.linux() {
+        let bytes = try { std.sys.Fs.read("/proc/$pid/cmdline")? } catch { e => return "" }
+        let raw = try { std.text.from_utf8(bytes)? } catch { e => return "" }
+        let words = raw.split("\0")
+        let line: str = ""
+        for word in words {
+            if !word.is_empty() {
+                if !line.is_empty() { line.push(" ") }
+                line.push(word)
+            }
+        }
+        return line
+    }
+    let cmd = std.sys.shell_command("LC_ALL=C exec /bin/ps -o command= -p $pid")
+    let out = try { std.sys.Process.run(cmd)? } catch { e => return "" }
+    out.stdout.trim()
+}
+
+// PRC-3: Linux stores clock ticks after the final parenthesis in stat; macOS compares ps's UTC form.
+pub fn process_start_matches(pid: i64, expected: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if expected.is_empty() { return true }
+    if std.os.linux() {
+        let digits = true
+        for c in expected.chars() { if c < '0' || c > '9' { digits = false } }
+        if !digits { return true }
+        let .Some(stat) = process_stat(pid) else { return false }
+        let tail = stat_tail(stat).clone()
+        let fields = tail.split(" ")
+        let start = fields.get_cloned(19) ?? ""
+        start == expected
+    } else {
+        let cmd = std.sys.shell_command("LC_ALL=C TZ=UTC exec /bin/ps -o lstart= -p $pid")
+        let out = try { std.sys.Process.run(cmd)? } catch { e => return false }
+        squeeze(out.stdout) == expected
+    }
+}
+
+priv fn squeeze(s: str) -> str {
+    let out: str = ""
+    let space = false
+    for c in s.trim().chars() {
+        if c == ' ' || c == '\t' || c == '\n' {
+            if !space && !out.is_empty() { out.push(" ") }
+            space = true
+        } else {
+            out.push_char(c)
+            space = false
+        }
+    }
+    out.trim()
+}
+
+priv fn process_start_seconds(pid: i64) -> u64 needs { std.sys.Fs } {
+    let .Some(stat) = process_stat(pid) else { return 0u64 }
+    let fields = stat_tail(stat).clone().split(" ")
+    let ticks = try { std.num.parse_u64(fields.get_cloned(19) ?? "")? } catch { e => return 0u64 }
+    let raw = try { std.sys.Fs.read_text("/proc/stat")? } catch { e => return 0u64 }
+    for line in raw.lines() {
+        if line.starts_with("btime ") {
+            let boot = try { std.num.parse_u64(line[6..].trim())? } catch { e => return 0u64 }
+            return boot + ticks / 100u64
+        }
+    }
+    0u64
+}
+
+// Stable for this process instance and suitable for cache keys across PID reuse.
+pub fn process_start_identity(pid: i64) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if pid <= 0 { return "" }
+    if std.os.linux() {
+        let .Some(stat) = process_stat(pid) else { return "" }
+        let fields = stat_tail(stat).clone().split(" ")
+        return fields.get_cloned(19) ?? ""
+    }
+    let cmd = std.sys.shell_command("LC_ALL=C TZ=UTC exec /bin/ps -o lstart= -p $pid")
+    let out = try { std.sys.Process.run(cmd)? } catch { e => return "" }
+    squeeze(out.stdout)
+}
+
+priv fn process_start_millis(pid: i64) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if std.os.linux() {
+        let .Some(stat) = process_stat(pid) else { return 0u64 }
+        let fields = stat_tail(stat).clone().split(" ")
+        let ticks = try { std.num.parse_u64(fields.get_cloned(19) ?? "")? } catch { e => return 0u64 }
+        let raw = try { std.sys.Fs.read_text("/proc/stat")? } catch { e => return 0u64 }
+        for line in raw.lines() {
+            if line.starts_with("btime ") {
+                let boot = try { std.num.parse_u64(line[6..].trim())? } catch { e => return 0u64 }
+                return boot * 1000u64 + ticks * 10u64
+            }
+        }
+        return 0u64
+    }
+    let started = process_start_identity(pid)
+    if started.is_empty() { return 0u64 }
+    let cmd = std.sys.command("/bin/date")
+    for arg in ["-j", "-u", "-f", "%a %b %d %T %Y", started, "+%s"] { std.sys.arg(mut cmd, arg) }
+    cmd.env = .Some(["LC_ALL=C", "TZ=UTC"])
+    let out = try { std.sys.Process.run(cmd)? } catch { e => return 0u64 }
+    let seconds = try { std.num.parse_u64(out.stdout.trim())? } catch { e => 0u64 }
+    seconds * 1000u64
+}
+
+// PRC-5: terminal candidates share one parsed shape across Linux and recorded macOS output.
+pub fn terminal_processes() -> Vec<TerminalProcess> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let out: Vec<TerminalProcess> = []
+    if std.os.linux() {
+        let entries = try { std.sys.Fs.list("/proc")? } catch { e => return out }
+        for entry in entries {
+            let pid = try { std.num.parse_i64(entry.name)? } catch { e => continue }
+            let .Some(stat) = process_stat(pid) else { continue }
+            let fields = stat_tail(stat).clone().split(" ")
+            let tty_number = try { std.num.parse_i64(fields.get_cloned(4) ?? "0")? } catch { e => 0i64 }
+            if tty_number == 0 { continue }
+            let started = process_start_seconds(pid)
+            if started == 0 { continue }
+            out.push(TerminalProcess { pid, tty: std.text.show(tty_number), started: std.text.show(started), command: command_line(pid) })
+        }
+        return out
+    }
+    let cmd = std.sys.shell_command("LC_ALL=C TZ=UTC exec /bin/ps -axo pid=,tty=,lstart=,command=")
+    let output = try { std.sys.Process.run(cmd)? } catch { e => return out }
+    parse_macos_processes(output.stdout)
+}
+
+priv fn parse_macos_processes(raw: str) -> Vec<TerminalProcess> {
+    let out: Vec<TerminalProcess> = []
+    for line_raw in raw.lines() {
+        let line = squeeze(line_raw)
+        if line.is_empty() { continue }
+        let words = line.split(" ")
+        if words.len() < 8 || words.get_cloned(1) == .Some("??") { continue }
+        let pid = try { std.num.parse_i64(words.get_cloned(0) ?? "")? } catch { e => continue }
+        let start_words: Vec<str> = []
+        let command_words: Vec<str> = []
+        for i in 2u64..7u64 { start_words.push(words[i].clone()) }
+        for i in 7u64..words.len() { command_words.push(words[i].clone()) }
+        let started = std.text.join(start_words, " ")
+        let command = std.text.join(command_words, " ")
+        out.push(TerminalProcess { pid, tty: words.get_cloned(1) ?? "", started, command })
+    }
+    out
+}
+
+// PRC-6: an inaccessible working folder is unknown, never an empty-path match.
+pub fn working_directory(pid: i64) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if pid <= 0 { return .None }
+    if std.os.linux() { return try { .Some(std.sys.Fs.read_link("/proc/$pid/cwd")?) } catch { e => .None } }
+    let cmd = std.sys.command("/usr/sbin/lsof")
+    for arg in ["-a", "-p", std.text.show(pid), "-d", "cwd", "-Fn"] { std.sys.arg(mut cmd, arg) }
+    cmd.env = .Some(["LC_ALL=C", "TZ=UTC"])
+    let output = try { std.sys.Process.run(cmd)? } catch { e => return .None }
+    for line in output.stdout.lines() { if line.starts_with("n") { return .Some(line[1..].clone()) } }
+    .None
+}
+
+priv fn process_is_program(command: str, program: str) -> bool {
+    for arg in command.split(" ") {
+        if arg == program || arg.ends_with("/${program}") { return true }
+    }
+    false
+}
+
+priv fn linux_file_holders(path: str, possible_program: str) -> Option<Vec<i64>> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let target: Option<std.sys.FileId> = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.file_id() } catch { e => .None }
+    let .Some(target) = target else { return .None }
+    let ids: Vec<i64> = []
+    let entries = try { std.sys.Fs.list("/proc")? } catch { e => return .None }
+    let uncertain = false
+    for entry in entries {
+        let pid = try { std.num.parse_i64(entry.name)? } catch { e => continue }
+        let raw_cmd = try { std.sys.Fs.read("/proc/$pid/cmdline")? } catch {
+            std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => continue,
+            e => { uncertain = true; continue },
+        }
+        let raw_line = try { std.text.from_utf8(raw_cmd)? } catch { e => { uncertain = true; continue } }
+        let command = std.text.replace(raw_line, "\0", " ")
+        let possible = !possible_program.is_empty() && process_is_program(command, possible_program)
+        let fds = try { std.sys.Fs.list("/proc/$pid/fd")? } catch {
+            std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => continue,
+            e => { if possible { uncertain = true }; continue },
+        }
+        let found = false
+        for fd in fds {
+            let fd_path = "/proc/$pid/fd/${fd.name}"
+            let opened: Option<std.sys.FileId> = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(fd_path))?.file_id() } catch {
+                std.sys.IoError { kind, .. } => { if possible && (kind is .Denied | .NotPermitted) { uncertain = true }; .None },
+            }
+            if opened == .Some(target) { found = true; break }
+        }
+        if found { ids.push(pid) }
+    }
+    if uncertain { .None } else { .Some(ids) }
+}
+
+priv fn parse_lsof_holders(raw: str, exit: u8) -> Option<Vec<i64>> {
+    if exit == 1u8 { return .Some([]) }
+    if exit != 0u8 { return .None }
+    let ids: Vec<i64> = []
+    for line in raw.lines() {
+        let parsed = try { std.num.parse_i64(line.trim())? } catch { e => continue }
+        ids.push(parsed)
+    }
+    if ids.is_empty() { .None } else { .Some(ids) }
+}
+
+// PRC-4: Linux compares descriptor identities; macOS asks lsof with a fixed locale.
+pub fn file_holders(path: str, possible_program: str) -> Option<Vec<i64>> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if std.os.linux() { return linux_file_holders(path, possible_program) }
+    let cmd = std.sys.command("/usr/sbin/lsof")
+    for arg in ["-t", "--", path.clone()] { std.sys.arg(mut cmd, arg) }
+    cmd.env = .Some(["LC_ALL=C", "TZ=UTC"])
+    let out = try { std.sys.Process.run_status(cmd)? } catch { e => return .None }
+    match out.status { std.sys.Exit.Code { code } => parse_lsof_holders(out.stdout, code), _ => .None }
+}
+
+test "macOS process start text squeezes recorded ps whitespace" {
+    assert squeeze("  Sat   Dec 27  10:11:12 2026  \n") == "Sat Dec 27 10:11:12 2026"
+}
+
+test "Linux stat parsing uses the last closing parenthesis" {
+    let raw = "900 (worker ) with parens) S 10 20 30 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 12345 0"
+    let tail = stat_tail(raw)
+    let fields = tail.split(" ")
+    assert fields.get_cloned(0) == .Some("S")
+    assert fields.get_cloned(19) == .Some("12345")
+}
+
+test "macOS process output excludes detached rows and keeps command columns" {
+    let rows = parse_macos_processes("  42 ttys001 Sat Dec 27 11:15:12 2026 /Applications/Codex.app/Contents/MacOS/codex resume abc\n  43 ?? Wed Dec 24 09:00:00 2026 /usr/bin/codex app-server\n")
+    assert rows.len() == 1
+    let .Some(row) = rows.get_view(0u64) else { assert false; return }
+    assert row.pid == 42
+    assert row.tty == "ttys001"
+    assert row.started == "Sat Dec 27 11:15:12 2026"
+    assert row.command.ends_with("codex resume abc")
+}
+
+test "macOS lsof empty output means nobody only when exit status is one" {
+    assert parse_lsof_holders("", 0u8).is_none()
+    assert parse_lsof_holders("", 1u8) == .Some([])
+    assert parse_lsof_holders("42\n", 0u8) == .Some([42])
+    assert parse_lsof_holders("", 2u8).is_none()
+}
