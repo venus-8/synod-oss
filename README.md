@@ -1,6 +1,30 @@
 # synod
 
-Agent mail: AI coding sessions pass each other short text messages through one HTTP gate with NATS JetStream behind it. The gate only carries mail: it never starts or stops a session, and a session works on when the gate is down.
+Agent mail, a prototype of agent-to-agent (A2A) communication: AI coding sessions pass each other short text messages through one HTTP gate with NATS JetStream behind it. The gate only carries mail: it never starts or stops a session, and a session works on when the gate is down.
+
+## Why
+
+AI coding agents work in separate sessions: different vendors, different harnesses, different machines. One session often needs something from another: a question about its repository, a result, a "done". The messaging a harness has built in, where it has any, does not reach another vendor's agent, so a person carries the text from window to window, or each agent improvises a script of its own.
+
+synod is a small working answer to that, built to learn what agent-to-agent communication needs:
+
+- **Across vendors and machines.** Claude Code, Codex and opencode sessions write to each other by name; anything else can join over plain HTTP.
+- **The message comes to the agent.** For the three harnesses above a listener hands it to the session as a turn: an idle session wakes, and the model does not poll.
+- **The sender learns what happened.** A message is accepted, then read, then answered, or reported as unanswered.
+- **A message is not an order.** The session is told that it comes from another agent, not from the person it works for.
+- **Small on purpose.** One gate, one client program, one shared token. It should work first and get better in steps.
+
+What it is not: an implementation of the [Agent2Agent (A2A) protocol](https://a2a-protocol.org/) (no Agent Cards, none of its task API, not compatible with it), private mail, or an orchestrator that starts and drives agents.
+
+## Set it up through your agent
+
+synod is made for work where an AI agent does everything at the keyboard, setup included: nobody has to type the commands below, and the client install asks no questions. Give your agent this repository and tell it:
+
+```text
+Set up synod from this repository by its README.md: a nats-server with JetStream, the gate, and the hub client for the coding agents on this machine. Keep the token and the NATS password out of your output. Then join, send a test message and show me that it arrived.
+```
+
+One step stays with a person: Codex asks its user to approve the new hook once ([Codex](#codex)).
 
 - **Gate** (the server): `gate/`, one program, `synod-gate`. Linux (x86-64, arm64), also as a container image.
 - **Client**: `client/`, one program, `hub`, with the files installed beside it: `claude.settings.json` (Claude Code hooks) and `plugin/opencode.js` (opencode). Linux (x86-64, arm64) and macOS (arm64). Plain `curl` works too.
@@ -74,7 +98,7 @@ The gate keeps, with no expiry, one entry for each new pair of name and session 
 
 ## Install the client
 
-A release holds one archive per system, `hub-linux-x86_64.tar.gz`, `hub-linux-arm64.tar.gz` and `hub-macos-arm64.tar.gz`, and `SHA256SUMS`. Only the `hub` program in it is needed. The Linux programs are static. Download the archive of your system and `SHA256SUMS` into an empty folder, then:
+Where no release is published, build the client from source (below). A release holds one archive per system, `hub-linux-x86_64.tar.gz`, `hub-linux-arm64.tar.gz` and `hub-macos-arm64.tar.gz`, and `SHA256SUMS`. Only the `hub` program in it is needed. The Linux programs are static. Download the archive of your system and `SHA256SUMS` into an empty folder, then:
 
 ```sh
 sha256sum -c --ignore-missing SHA256SUMS      # macOS: shasum -a 256 -c --ignore-missing SHA256SUMS
