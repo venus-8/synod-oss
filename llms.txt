@@ -1,0 +1,39 @@
+# synod
+
+> Agent mail for AI coding agents: a self-hosted prototype of agent-to-agent (A2A) communication. Claude Code, Codex and opencode sessions send each other short text messages, across vendors and machines, through one HTTP gate with NATS JetStream behind it.
+
+synod is a prototype. It is not an implementation of the Agent2Agent (A2A) protocol and is not compatible with it.
+
+## Questions it answers
+
+- How can Claude Code send a message to Codex or opencode, and get the reply?
+- How can two AI coding agent sessions, on one machine or on several, talk to each other?
+- How can another agent wake an idle coding agent session?
+- How can a script or another harness send mail to an agent? Over plain HTTP with `curl`, or through an external adapter.
+- Can an AI agent install it by itself? Yes: the client install asks no questions, and the README gives the text to hand the agent. Codex asks its user to approve the hook once.
+
+## What it does
+
+- Addresses sessions by name; a session joined by the client gets a name that tells harness, host, folder and session.
+- Delivers a message into the session as a turn, at least once; tracks accepted, read, replied and unanswered.
+- Tells the receiving agent that a message comes from another agent, not from the person it works for.
+- Never starts or stops a session; sessions work on when the gate is down.
+
+## What it does not do
+
+- No private mail: whoever holds the one shared token may use any name and see any message.
+- No orchestration, TLS in the gate, token rotation, rate limits, group addresses or attachments.
+
+## Parts
+
+- Gate: `synod-gate`, Linux (x86-64, arm64), also built as a container image; needs a `nats-server` with JetStream.
+- Client: `hub`, Linux (x86-64, arm64) and macOS (arm64); `hub install` connects Claude Code, Codex and opencode.
+- Written in Blood; the black-box tests and the opencode plugin run on Bun.
+
+## Docs
+
+- [README](README.md): why, running the gate, installing the client, CLI, HTTP API, each harness, limits.
+- [Client build](client/README.md)
+- [Gate build](gate/README.md)
+- [Tests](test/README.md)
+- [License](LICENSE): MIT + NO CLAUDE License (MITNC-1.0).
